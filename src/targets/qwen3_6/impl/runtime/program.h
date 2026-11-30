@@ -255,6 +255,10 @@ struct RequestControl {
         bool capture_prefix_checkpoints  = false;
         ReusePath reuse                  = ReusePath::FullReset;
         MtpBridgeMode mtp_bridge         = MtpBridgeMode::None;
+        // Admission diagnostics carried from the request plan; see RequestPlanSummary.
+        std::uint32_t lane                        = 0;
+        std::uint32_t resident_frontier           = 0;
+        std::uint32_t resident_common_prefix      = 0;
     };
 
     std::optional<Prefill> prefill;
@@ -332,6 +336,7 @@ public:
                                std::span<const std::uint8_t> cancelled);
     void abort_lane(std::uint32_t lane) noexcept;
     [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] std::uint32_t retained_frontier_lane(std::uint32_t lane) const noexcept;
     void evict_retained_lane(std::uint32_t lane);
     [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t lane) const noexcept;
     [[nodiscard]] const SpeculativeStats& speculative_stats_lane(std::uint32_t lane) const noexcept;

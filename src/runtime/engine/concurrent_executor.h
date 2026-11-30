@@ -503,8 +503,11 @@ private:
         if (request->begin) {
             result.reused_prompt_tokens = request->begin->reused_prompt_tokens;
             result.prefix_reuse_path    = request->begin->prefix_reuse_path;
+            result.resident_frontier_tokens      = request->begin->resident_frontier_tokens;
+            result.resident_common_prefix_tokens = request->begin->resident_common_prefix_tokens;
         }
         if (request->lane) {
+            result.admission_lane = *request->lane + 1;
             result.timings = instance_.program->generation_timings_lane(*request->lane);
             result.timings.prepare_seconds = request->prepare_seconds;
             result.speculative = instance_.program->speculative_stats_lane(*request->lane);
@@ -805,15 +808,28 @@ private:
     find_admission_lane(const std::shared_ptr<Request>& request) {
         std::optional<LaneChoice> selected;
         std::uint32_t selected_reuse = 0;
+        std::uint32_t selected_retained = 0;
+        // Reuse decides the lane outright. On a reuse tie the request must not silently
+        // overwrite whichever lane happens to have the lower index: prefer the lane holding
+        // the least retained state, so an unrelated short request lands beside a long-lived
+        // conversation instead of evicting it from its lane.
+        const auto improves = [&](std::uint32_t reuse, std::uint32_t retained) {
+            return !selected || reuse > selected_reuse ||
+                   (reuse == selected_reuse && retained < selected_retained);
+        };
+        const auto retained_frontier = [&](std::uint32_t lane) {
+            return instance_.program->retained_frontier_lane(lane);
+        };
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] != nullptr) { continue; }
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
             if (instance_.program->can_admit_lane(lane, plan) &&
-                (!selected || reuse > selected_reuse)) {
-                selected       = LaneChoice{.lane = lane};
-                selected_reuse = reuse;
+                improves(reuse, retained_frontier(lane))) {
+                selected           = LaneChoice{.lane = lane};
+                selected_reuse     = reuse;
+                selected_retained  = retained_frontier(lane);
             }
         }
         if (selected) { return selected; }
@@ -824,12 +840,10 @@ private:
             const Plan& plan          = *request->lane_plans[lane];
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
             if (instance_.program->can_admit_lane_after_retained_eviction(lane, plan) &&
-                (!selected || reuse > selected_reuse)) {
-                selected = LaneChoice{
-                    .lane           = lane,
-                    .evict_retained = true,
-                };
-                selected_reuse = reuse;
+                improves(reuse, retained_frontier(lane))) {
+                selected           = LaneChoice{.lane = lane, .evict_retained = true};
+                selected_reuse     = reuse;
+                selected_retained  = retained_frontier(lane);
             }
         }
         return selected;

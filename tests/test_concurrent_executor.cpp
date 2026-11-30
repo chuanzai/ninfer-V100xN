@@ -320,6 +320,7 @@ public:
     }
 
     [[nodiscard]] bool has_retained_lane(std::uint32_t) const noexcept { return false; }
+    [[nodiscard]] std::uint32_t retained_frontier_lane(std::uint32_t) const noexcept { return 0; }
     void evict_retained_lane(std::uint32_t) noexcept {}
     [[nodiscard]] ninfer::GenerationTimings generation_timings_lane(std::uint32_t) const noexcept {
         return {};

@@ -471,6 +471,11 @@ struct GenerationResult {
     FinishReason finish_reason         = FinishReason::None;
     std::uint32_t reused_prompt_tokens = 0;
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
+    // Admission diagnostics: 1-based lane that served the request, the lane's retained state
+    // before reuse, and the true token common prefix against that resident state.
+    std::uint32_t admission_lane               = 0;
+    std::uint32_t resident_frontier_tokens     = 0;
+    std::uint32_t resident_common_prefix_tokens = 0;
     GenerationTimings timings;
     SpeculativeStats speculative;
 };

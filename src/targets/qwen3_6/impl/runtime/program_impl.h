@@ -916,6 +916,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             .capture_prefix_checkpoints = request_plan.capture_prefix_checkpoints,
             .reuse                      = request_plan.reuse,
             .mtp_bridge                 = request_plan.mtp_bridge,
+            .lane                       = lane,
+            .resident_frontier          = request_plan.summary.resident_frontier_tokens,
+            .resident_common_prefix     = request_plan.summary.resident_common_prefix_tokens,
         };
         request.prefill.emplace(std::move(prefill));
         auto& staged = *request.prefill;
@@ -1173,6 +1176,11 @@ bool ProgramImplCore::has_retained_lane(std::uint32_t lane) const noexcept {
     return lane < max_concurrency && sequences[lane].retained;
 }
 
+std::uint32_t ProgramImplCore::retained_frontier_lane(std::uint32_t lane) const noexcept {
+    return lane < max_concurrency && sequences[lane].retained ?
+               sequences[lane].execution_frontier : 0;
+}
+
 void ProgramImplCore::evict_retained_lane(std::uint32_t lane) {
     if (!has_retained_lane(lane)) { return; }
     archive_prefix(sequences[lane]);
@@ -1310,15 +1318,21 @@ void ProgramImplCore::trim_prefix_history() {
         if (tokens <= prefix_cache_tokens && state_bytes <= kPrefixCheckpointBudget) { break; }
         if (tokens <= prefix_cache_tokens) {
             // Keep branch endpoints; interior frontiers are expendable under state pressure.
-            bool removed = false;
-            for (auto& branch : prefix_history) {
-                if (branch->checkpoints.size() > 1) {
-                    branch->checkpoints.erase(branch->checkpoints.begin());
-                    removed = true;
-                    break;
+            // Trim the branch with the smallest endpoint first: short side branches surrender
+            // one interior image each, while the long main-conversation branch keeps its
+            // reusable frontiers as long as anything smaller can pay the budget instead.
+            auto victim = prefix_history.end();
+            for (auto it = prefix_history.begin(); it != prefix_history.end(); ++it) {
+                if ((*it)->checkpoints.size() > 1 &&
+                    (victim == prefix_history.end() ||
+                     (*it)->frontier < (*victim)->frontier)) {
+                    victim = it;
                 }
             }
-            if (removed) { continue; }
+            if (victim != prefix_history.end()) {
+                (*victim)->checkpoints.erase((*victim)->checkpoints.begin());
+                continue;
+            }
         }
         prefix_history.erase(prefix_history.begin()); // FIFO oldest branch, including its private suffix.
         for (auto& sequence : sequences) {
@@ -2637,7 +2651,11 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
     RequestControl::Prefill& staged = *request.prefill;
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
                                         .reused_prompt_tokens = staged.base,
-                                        .prefix_reuse_path    = staged.reuse};
+                                        .prefix_reuse_path    = staged.reuse,
+                                        .lane                 = staged.lane,
+                                        .resident_frontier_tokens = staged.resident_frontier,
+                                        .resident_common_prefix_tokens =
+                                            staged.resident_common_prefix};
     std::uint32_t processed_prompt_tokens = 0;
     const auto started                    = Clock::now();
     try {

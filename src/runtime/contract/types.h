@@ -56,12 +56,22 @@ struct RequestPlanSummary {
     std::size_t transient_alignment       = 1;
     AdmissionResources admission;
     std::uint64_t service_work_quanta = 0;
+    // Admission diagnostics, filled for the lane this plan was built for. The retained frontier
+    // is the lane's resident state BEFORE this request; the common prefix is the true token
+    // mismatch position of this prompt against that resident ledger (0 on an unretained lane).
+    // reusable_prompt_tokens can only stand at a complete-state frontier, while the common
+    // prefix shows how much identity the lane actually held when the plan was made.
+    std::uint32_t resident_frontier_tokens      = 0;
+    std::uint32_t resident_common_prefix_tokens = 0;
 };
 
 struct BeginSummary {
     std::uint32_t prompt_tokens        = 0;
     std::uint32_t reused_prompt_tokens = 0;
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
+    std::uint32_t lane                        = 0;
+    std::uint32_t resident_frontier_tokens      = 0;
+    std::uint32_t resident_common_prefix_tokens = 0;
 };
 
 struct GeneratedRound {

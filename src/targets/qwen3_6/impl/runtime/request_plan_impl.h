@@ -42,6 +42,17 @@ std::uint32_t pages_for_tokens(std::uint32_t tokens) noexcept {
     return 1U + (tokens - 1U) / static_cast<std::uint32_t>(kPagedKVPageSize);
 }
 
+// True token mismatch position of the prompt against a lane's resident ledger. Diagnostic only:
+// the plan may still only reuse at complete-state frontiers, but this number separates
+// "no checkpoint near the divergence" from "the conversation actually diverged here".
+std::uint32_t common_prefix_tokens(const std::vector<TokenId>& prompt,
+                                   const std::vector<TokenId>& resident) noexcept {
+    const std::size_t limit = std::min(prompt.size(), resident.size());
+    std::size_t index = 0;
+    while (index < limit && prompt[index] == resident[index]) { ++index; }
+    return static_cast<std::uint32_t>(index);
+}
+
 std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
                                      std::uint32_t reuse_base, std::uint32_t prefill_chunk,
                                      std::size_t prefill_splits) noexcept {
@@ -198,6 +209,10 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
 
     auto plan                         = std::make_unique<RequestPlanImpl>();
     plan->summary                     = base.summary;
+    plan->summary.resident_frontier_tokens =
+        sequence.retained ? sequence.execution_frontier : 0;
+    plan->summary.resident_common_prefix_tokens =
+        sequence.retained ? common_prefix_tokens(prompt.token_ids, sequence.ledger) : 0;
     plan->sampling                    = base.sampling;
     plan->text_kv_page_entitlement    = base.text_kv_page_entitlement;
     plan->backend_kv_page_entitlement = base.backend_kv_page_entitlement;

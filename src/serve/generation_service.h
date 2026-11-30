@@ -38,6 +38,9 @@ struct GenerationMetrics {
     std::vector<std::uint64_t> speculative_accepted_per_position;
     std::uint32_t prefix_cache_hit_tokens     = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::FullReset;
+    std::uint32_t admission_lane               = 0;
+    std::uint32_t resident_frontier_tokens     = 0;
+    std::uint32_t resident_common_prefix_tokens = 0;
 };
 
 struct GenerationOutcome {
