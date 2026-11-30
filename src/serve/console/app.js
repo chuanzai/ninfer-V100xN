@@ -561,10 +561,13 @@
       "模型驻留": (ov.residency || {}).state || "—",
       "接口密钥": h.api_key ? "已设置" : "未设置",
     });
+    const cpuThreads = String(m.threads || ov.hardware_static?.threads || "").trim();
+    const cpuCores = Number(m.cores || ov.hardware_static?.cores || 0);
+    const cpuModel = m.cpu_model || ov.hardware_static?.cpu_model || "";
     $("aboutMachine").innerHTML = pairs({
       "主机": m.host || "—",
       "显卡": (m.gpus || []).map((g) => `${g.name}${g.vram_total_mib ? ` · ${fmtNum(g.vram_total_mib / 1024, 0)} GB` : ""}`).join(" / ") || "—",
-      "CPU": String(m.threads || "").trim() ? `${String(m.threads).trim()} 线程` : (ov.hardware_static?.threads ? `${ov.hardware_static.threads} 线程` : "—"),
+      "CPU": [cpuModel, cpuCores ? `${cpuCores} 核` : "", cpuThreads ? `${cpuThreads} 线程` : ""].filter(Boolean).join(" · ") || "—",
       "内存": m.ram?.total_bytes ? `${fmtNum(m.ram.total_bytes / 2 ** 30, 0)} GB` : "—",
     });
 

@@ -158,12 +158,23 @@ def machine_info() -> dict:
         default=None,
     )
     host = remote("hostname").stdout.strip()
+    cpu_model = remote(
+        "awk -F: '/^model name/{sub(/^[[:space:]]+/, \"\", $2); "
+        "sub(/[[:space:]]+$/, \"\", $2); printf \"%s\", $2; exit}' /proc/cpuinfo"
+    ).stdout.strip()
+    cores_text = remote(
+        "awk -F: '/^physical id/{p=$2} /^core id/{k=(p+0)\":\"($2+0); "
+        "if(!seen[k]++) n++} END{printf \"%d\", n+0}' /proc/cpuinfo"
+    ).stdout.strip()
+    cores = int(cores_text) if cores_text.isdigit() and int(cores_text) > 0 else None
     try:
         threads = int(remote("nproc").stdout.strip())
     except ValueError:
         threads = None
     return {
         "host": host or TARGET_HOST,
+        "cpu_model": cpu_model or None,
+        "cores": cores,
         "gpus": gpus,
         "ram": ram,
         "gpu_util": max((g["util_pct"] for g in gpus), default=None),
@@ -180,7 +191,6 @@ def machine_info() -> dict:
         "gpu_pcie_width_max": weakest.get("pcie_width_max") if weakest else None,
         "gpu_pcie_bottleneck": weakest,
         "pcie": weakest,
-        "cores": None,
         "threads": threads,
     }
 
@@ -672,6 +682,7 @@ def build_overview() -> dict:
         "engine": engine,
         "hardware_static": {
             "gpu_name": gpus[0].get("name") if gpus else None,
+            "cpu_model": machine.get("cpu_model"),
             "cores": machine.get("cores"),
             "threads": machine.get("threads"),
         },

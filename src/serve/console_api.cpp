@@ -333,6 +333,16 @@ nlohmann::json ConsoleApi::machine_json() const {
     const HostSample latest = history_.empty() ? HostSample{} : history_.back();
     const std::string host = capture("hostname 2>/dev/null");
     const std::string threads = capture("nproc 2>/dev/null");
+    // CPU model is static for the lifetime of the process; read /proc once.
+    static const std::string cpu_model = capture(
+        "awk -F: '/^model name/{sub(/^[[:space:]]+/, \"\", $2); "
+        "sub(/[[:space:]]+$/, \"\", $2); printf \"%s\", $2; exit}' "
+        "/proc/cpuinfo 2>/dev/null");
+    // Physical cores = unique (physical id, core id) pairs; HT siblings collapse.
+    static const std::string cpu_cores = capture(
+        "awk -F: '/^physical id/{p=$2} /^core id/{k=(p+0) \":\" ($2+0); "
+        "if(!seen[k]++) n++} END{printf \"%d\", n+0}' /proc/cpuinfo 2>/dev/null");
+    const bool cores_ok = !cpu_cores.empty() && to_double(cpu_cores) > 0;
     const std::string gpus = capture(
         "nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu,"
         "temperature.gpu,power.draw,power.limit,pcie.link.gen.current,pcie.link.gen.max,"
@@ -399,8 +409,9 @@ nlohmann::json ConsoleApi::machine_json() const {
         {"gpu_pcie_tx_mb", latest.pcie_tx_mb},
         {"gpu_pcie_bottleneck", gpu_array.empty() ? nlohmann::json() : gpu_array.front()},
         {"pcie", gpu_array.empty() ? nlohmann::json() : gpu_array.front()},
-        {"cores", nullptr},
+        {"cores", cores_ok ? nlohmann::json(static_cast<int>(to_double(cpu_cores))) : nlohmann::json(nullptr)},
         {"threads", threads.empty() ? nullptr : nlohmann::json(threads)},
+        {"cpu_model", cpu_model.empty() ? nlohmann::json(nullptr) : nlohmann::json(cpu_model)},
     };
 }
 
