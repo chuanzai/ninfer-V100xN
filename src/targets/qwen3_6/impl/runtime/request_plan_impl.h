@@ -128,8 +128,13 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     base->summary.transient_bytes        = 0;
     base->sampling                       = translate_sampling(options.sampling);
     base->allow_prefix_reuse             = options.allow_prefix_reuse && !resident_vision;
+    // State images contain only the linear-attention state and the tail hidden; neither
+    // depends on whether earlier tokens were visual. prefix_matches() validates vision
+    // items before reuse, so multimodal prompts can safely capture and reuse checkpoints
+    // when the sparse RAM-KV retrieval path is off (it is the only path that cannot
+    // reproduce resident vision state).
     base->capture_prefix_checkpoints = options.allow_prefix_reuse && prompt.identity.reusable &&
-        !prompt.has_media() && ram_kv.gpu_tokens == 0 &&
+        !resident_vision && ram_kv.gpu_tokens == 0 &&
         speculative_backend != SpeculativeBackend::DFlash &&
         prefix_checkpoint_bytes() <= kPrefixCheckpointBudget / max_concurrency;
     const std::uint32_t reserved_context_tokens =
@@ -249,7 +254,10 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         }
         // A shorter/edited prompt can still claim any retained complete state image.
         // Prefer the longest matching frontier, not the checkpoint's original purpose.
-        if (!prompt.has_media() && ram_kv.gpu_tokens == 0 &&
+        // Multimodal prompts are allowed too: prefix_matches() validates the vision
+        // items in the reused prefix, and only the sparse RAM-KV path cannot reproduce
+        // resident vision state.
+        if (!resident_vision && ram_kv.gpu_tokens == 0 &&
             speculative_backend != SpeculativeBackend::DFlash) {
             for (const auto& checkpoint : sequence.prefix_checkpoints) {
                 if (checkpoint.frontier > plan->reuse_base &&
