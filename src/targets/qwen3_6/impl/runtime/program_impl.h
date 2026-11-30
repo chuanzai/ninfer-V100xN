@@ -2862,6 +2862,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             std::uint32_t nominal =
                 std::min(quantum, staged.prompt_tokens - staged.cursor);
             std::uint32_t early_frontier = 0;
+            std::uint32_t tail_checkpoint_frontier = 0;
             std::uint64_t checkpoint_interval = 0;
             if (staged.capture_prefix_checkpoints) {
                 const auto images = kPrefixCheckpointBudget / max_concurrency / prefix_checkpoint_bytes();
@@ -2877,6 +2878,19 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                     } else if (staged.cursor == early_frontier) {
                         // Rejoin the original chunk grid after the early split.
                         nominal = std::min(nominal, quantum - staged.cursor % quantum);
+                    }
+                }
+                // A re-rendered chat prompt differs from the previous prompt in its last
+                // token (the assistant turn opener), so a checkpoint captured exactly at
+                // prompt_tokens can never match the next turn. Keep a state a few tokens
+                // before the frontier instead: the next prompt's common prefix includes
+                // it, and only the small tail plus the new suffix needs prefill.
+                constexpr std::uint32_t kTailCheckpointMargin = 16;
+                if (staged.prompt_tokens > kTailCheckpointMargin) {
+                    tail_checkpoint_frontier = staged.prompt_tokens - kTailCheckpointMargin;
+                    if (staged.cursor < tail_checkpoint_frontier &&
+                        staged.cursor + nominal > tail_checkpoint_frontier) {
+                        nominal = tail_checkpoint_frontier - staged.cursor;
                     }
                 }
             }
@@ -2940,7 +2954,8 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                 sequence.dflash_context_frontier = staged.cursor;
             }
             if (staged.capture_prefix_checkpoints &&
-                (staged.cursor == early_frontier || staged.cursor == staged.prompt_tokens ||
+                (staged.cursor == early_frontier || staged.cursor == tail_checkpoint_frontier ||
+                 staged.cursor == staged.prompt_tokens ||
                  staged.cursor / checkpoint_interval !=
                      (staged.cursor - result.processed_tokens) / checkpoint_interval)) {
                 save_prefix_checkpoint(sequence, staged.cursor,
