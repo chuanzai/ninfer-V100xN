@@ -537,7 +537,7 @@
               const parts = [eventNames[o.event] || o.event, o.request?.request_id ?? "", o.throughput_tokens_per_second
                 ? `预填充=${(o.throughput_tokens_per_second.prefill || 0).toFixed(0)} 解码=${(o.throughput_tokens_per_second.decode || 0).toFixed(0)}`
                 : ""];
-              return `${new Date((o.timestamp_unix_ms || 0) / 1000).toLocaleTimeString("zh-CN", { hour12: false })} ${parts.filter(Boolean).join(" ")}`;
+              return `${new Date(o.timestamp_unix_ms || 0).toLocaleTimeString("zh-CN", { hour12: false })} ${parts.filter(Boolean).join(" ")}`;
             } catch (e) { return line.slice(0, 240); }
           }).join("\n")
         : "日志为空";
