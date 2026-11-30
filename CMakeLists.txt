@@ -83,6 +83,32 @@ if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
     "${CMAKE_CUDA_COMPILER_VERSION}")
 endif()
 
+# --- Build identity --------------------------------------------------------
+# The management console must report the version of the *running binary*, not
+# whatever the checkout happens to contain now. Resolve it at configure time
+# and bake it into ninfer_serve. A git-less source tree (release tarball)
+# degrades to "unknown" instead of failing the build.
+find_package(Git QUIET)
+if(GIT_FOUND)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" describe --tags --always --dirty --match "v*"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    OUTPUT_VARIABLE NINFER_BUILD_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    OUTPUT_VARIABLE NINFER_BUILD_COMMIT
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+endif()
+if(NOT NINFER_BUILD_VERSION)
+  set(NINFER_BUILD_VERSION "unknown")
+endif()
+if(NOT NINFER_BUILD_COMMIT)
+  set(NINFER_BUILD_COMMIT "unknown")
+endif()
+string(TIMESTAMP NINFER_BUILD_TIME "%Y-%m-%dT%H:%M:%SZ" UTC)
+
 set(NINFER_BUILD_MEDIA_ACQUIRE OFF)
 if(NINFER_BUILD_APPS OR BUILD_TESTING)
   set(NINFER_BUILD_MEDIA_ACQUIRE ON)

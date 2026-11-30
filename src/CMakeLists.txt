@@ -441,6 +441,10 @@ if(NINFER_BUILD_SERVE)
   ninfer_internal_includes(ninfer_serve)
   target_include_directories(ninfer_serve PRIVATE
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+  target_compile_definitions(ninfer_serve PRIVATE
+    NINFER_BUILD_VERSION="${NINFER_BUILD_VERSION}"
+    NINFER_BUILD_COMMIT="${NINFER_BUILD_COMMIT}"
+    NINFER_BUILD_TIME="${NINFER_BUILD_TIME}")
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine Threads::Threads
     PRIVATE ninfer_media_acquire PkgConfig::LIBCURL CUDA::cudart)

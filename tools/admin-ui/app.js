@@ -537,7 +537,7 @@
               const parts = [eventNames[o.event] || o.event, o.request?.request_id ?? "", o.throughput_tokens_per_second
                 ? `预填充=${(o.throughput_tokens_per_second.prefill || 0).toFixed(0)} 解码=${(o.throughput_tokens_per_second.decode || 0).toFixed(0)}`
                 : ""];
-              return `${new Date((o.timestamp_unix_ms || 0) / 1000).toLocaleTimeString("zh-CN", { hour12: false })} ${parts.filter(Boolean).join(" ")}`;
+              return `${new Date(o.timestamp_unix_ms || 0).toLocaleTimeString("zh-CN", { hour12: false })} ${parts.filter(Boolean).join(" ")}`;
             } catch (e) { return line.slice(0, 240); }
           }).join("\n")
         : "日志为空";
@@ -567,6 +567,21 @@
       "CPU": String(m.threads || "").trim() ? `${String(m.threads).trim()} 线程` : (ov.hardware_static?.threads ? `${ov.hardware_static.threads} 线程` : "—"),
       "内存": m.ram?.total_bytes ? `${fmtNum(m.ram.total_bytes / 2 ** 30, 0)} GB` : "—",
     });
+
+    // 版本由服务端在编译期写入 /console/api/overview，显示的是正在运行的二进制版本。
+    // 独立开发预览没有这个字段，保持占位而不是报错。
+    const v = ov.version || {};
+    const built = v.built ? new Date(v.built) : null;
+    const builtText = built && !Number.isNaN(built.getTime())
+      ? built.toLocaleString("zh-CN", { hour12: false })
+      : (v.built || "—");
+    if ($("aboutVersion")) {
+      $("aboutVersion").innerHTML = pairs({
+        "服务版本": v.string || "—",
+        "Git 提交": v.commit || "—",
+        "构建时间": builtText,
+      });
+    }
 
     const base = location.origin.replace(/:\d+$/, ":8080");
     const modelName = h.model || ov.engine?.model || "—";

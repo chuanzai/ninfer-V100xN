@@ -13,6 +13,18 @@
 #include <limits>
 #include <sstream>
 
+// Supplied by CMake at configure time. Defaults keep this file compilable
+// outside the project build (syntax checks, standalone host tools).
+#ifndef NINFER_BUILD_VERSION
+#define NINFER_BUILD_VERSION "unknown"
+#endif
+#ifndef NINFER_BUILD_COMMIT
+#define NINFER_BUILD_COMMIT "unknown"
+#endif
+#ifndef NINFER_BUILD_TIME
+#define NINFER_BUILD_TIME "unknown"
+#endif
+
 namespace ninfer::serve {
 namespace {
 
@@ -503,8 +515,15 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
         {"free", max_context > 0 ? std::max(0.0, static_cast<double>(max_context) - last.prompt_tokens - last.output_tokens) : 0},
     };
 
+    nlohmann::json version = {
+        {"string", NINFER_BUILD_VERSION},
+        {"commit", NINFER_BUILD_COMMIT},
+        {"built", NINFER_BUILD_TIME},
+    };
+
     return {
         {"ts", now_seconds()}, {"upstream_ok", engine.attached}, {"base_url", ""},
+        {"version", version},
         {"health", health}, {"residency", residency}, {"engine", engine_json},
         {"service", {{"flags", nlohmann::json::object()}}},
         {"machine", machine_json()}, {"history", history_json()},
