@@ -257,7 +257,7 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         // Multimodal prompts are allowed too: prefix_matches() validates the vision
         // items in the reused prefix, and only the sparse RAM-KV path cannot reproduce
         // resident vision state.
-        if (!resident_vision && ram_kv.gpu_tokens == 0 &&
+        if (!(prompt.has_media() && ram_kv.gpu_tokens != 0) && ram_kv.gpu_tokens == 0 &&
             speculative_backend != SpeculativeBackend::DFlash) {
             for (const auto& checkpoint : sequence.prefix_checkpoints) {
                 if (checkpoint.frontier > plan->reuse_base &&
