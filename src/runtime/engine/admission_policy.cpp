@@ -86,7 +86,14 @@ AdmissionProtection make_admission_protection(std::uint64_t epoch_id, std::uint6
     }
     add(survivors, head_resources);
     if (fits(survivors, capacity)) {
-        throw std::invalid_argument("protected head is not blocked by frozen incumbents");
+        // The head is already componentwise feasible alongside every active request. It can
+        // still be refused by find_admission_lane() for lane-level policy reasons -- e.g.
+        // preserving a long-lived retained conversation on the idle lane. That is a waiting
+        // condition, not an invariant violation: drain the incumbents and retry admission once
+        // a lane becomes available. Throwing here used to escape the admission loop, trip
+        // fail_all(), and leave the engine permanently unavailable (503 for every later request).
+        out.phase = ProtectionPhase::Drain;
+        return out;
     }
 
     std::array<std::size_t, kMaximumConcurrency> order{};

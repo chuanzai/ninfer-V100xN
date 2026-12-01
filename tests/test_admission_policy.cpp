@@ -89,6 +89,30 @@ int main() {
         ninfer::runtime::protected_head_safe_without_temporal(protection, after_donor, capacity),
         "released frontier did not mature behind a temporal borrower");
 
+    // A lane-policy refusal (e.g. preserved retained state on the idle lane) can leave the head
+    // componentwise feasible next to every incumbent. It must drain and retry, not throw: the
+    // old throw escaped the admission loop and permanently failed the whole engine (503).
+    const AdmissionResources small_head{1, 8, 8};
+    std::array<ActiveAdmissionSnapshot, 1> single_incumbent{
+        ActiveAdmissionSnapshot{
+            .request_id            = 5,
+            .resources             = {1, 16, 16},
+            .remaining_work_quanta = 10,
+        },
+    };
+    bool lane_policy_refusal_drains = false;
+    try {
+        const auto drain = ninfer::runtime::make_admission_protection(
+            8, 11, small_head, std::span<const ActiveAdmissionSnapshot>(single_incumbent),
+            capacity);
+        lane_policy_refusal_drains =
+            drain.phase == ninfer::runtime::ProtectionPhase::Drain && drain.donor_count == 0;
+    } catch (...) {
+        lane_policy_refusal_drains = false;
+    }
+    failures += check(lane_policy_refusal_drains,
+                      "resource-feasible lane-policy refusal must drain instead of throwing");
+
     failures += check(
         !ninfer::runtime::admission_resources_fit(AdmissionResources{1, 161, 1}, capacity) &&
             !ninfer::runtime::admission_resources_fit(AdmissionResources{1, 1, 129}, capacity),

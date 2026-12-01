@@ -1044,9 +1044,18 @@ private:
                 throw std::logic_error("exclusive-feasible request cannot enter an idle Engine");
             }
             if (!protection_) {
-                protection_.emplace(make_admission_protection(next_protection_epoch_++, head->id,
-                                                              head_base.admission, active.span(),
-                                                              admission_capacity_));
+                try {
+                    protection_.emplace(
+                        make_admission_protection(next_protection_epoch_++, head->id,
+                                                  head_base.admission, active.span(),
+                                                  admission_capacity_));
+                } catch (...) {
+                    // Admission bookkeeping has request-local blast radius: never let it reach
+                    // worker_loop and fail_all() the whole engine. Refuse only this head.
+                    (void)remove_pending_error(head, std::current_exception());
+                    control_progress = true;
+                    continue;
+                }
             }
             if (protected_head_safe_without_temporal(*protection_, active.span(),
                                                      admission_capacity_)) {
@@ -1376,7 +1385,20 @@ private:
                 }
 
                 if (have_pending && (membership.empty() || previous_unit_was_decode)) {
-                    const AdmissionProgress progress = try_admit_one();
+                    AdmissionProgress progress = AdmissionProgress::None;
+                    try {
+                        progress = try_admit_one();
+                    } catch (...) {
+                        // Scheduling/admission bookkeeping has request-local blast radius: a
+                        // stale slot or a policy frontier that cannot be frozen must refuse
+                        // only the head, not tear down the whole engine. GPU-unit failures from
+                        // prefill/decode still reach the outer handler and fail_all().
+                        const auto waiting = pending_snapshot();
+                        if (!waiting.empty()) {
+                            (void)remove_pending_error(waiting.front(), std::current_exception());
+                        }
+                        progress = AdmissionProgress::ControlProgress;
+                    }
                     if (progress == AdmissionProgress::RanGpuUnit) {
                         decode_rounds_since_prefill = 0;
                         previous_unit_was_decode = false;
