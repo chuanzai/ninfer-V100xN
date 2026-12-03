@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS {
 namespace {
@@ -51,6 +52,41 @@ std::uint32_t common_prefix_tokens(const std::vector<TokenId>& prompt,
     std::size_t index = 0;
     while (index < limit && prompt[index] == resident[index]) { ++index; }
     return static_cast<std::uint32_t>(index);
+}
+
+// Number of extra prefill steps the Program will create for checkpoint boundaries beyond
+// the plain chunk grid. advance_prefill_lane() consumes one service quantum per step, so
+// every intermediate frontier must be reserved by the plan. The final frontier is already
+// part of projected_service_work()'s base chunk count and is intentionally excluded here.
+std::size_t checkpoint_prefill_splits(std::uint32_t prompt_tokens, std::uint32_t cursor,
+                                      std::size_t max_concurrency, std::size_t checkpoint_bytes,
+                                      std::uint32_t pipeline_chunks,
+                                      std::uint32_t prefill_chunk) noexcept {
+    if (checkpoint_bytes == 0 || max_concurrency == 0) { return 0; }
+    const auto images = kPrefixCheckpointBudget / max_concurrency / checkpoint_bytes;
+    if (images == 0) { return 0; }
+
+    std::vector<std::uint64_t> frontiers;
+    const auto segments = std::max<std::size_t>(1, images - 1);
+    const auto span     = (static_cast<std::size_t>(prompt_tokens) + segments - 1) / segments;
+    const std::uint64_t quantum = static_cast<std::uint64_t>(prefill_chunk) * pipeline_chunks;
+    if (quantum != 0) {
+        const std::uint64_t interval = ((span + quantum - 1) / quantum) * quantum;
+        for (std::uint64_t boundary = interval; boundary < prompt_tokens; boundary += interval) {
+            frontiers.push_back(boundary);
+        }
+    }
+    if (images > 1) {
+        frontiers.push_back(std::min(64U, std::max(1U, prompt_tokens / 2)));
+    }
+    if (prompt_tokens > 16) { frontiers.push_back(prompt_tokens - 16); }
+
+    std::sort(frontiers.begin(), frontiers.end());
+    frontiers.erase(std::unique(frontiers.begin(), frontiers.end()), frontiers.end());
+    return static_cast<std::size_t>(std::count_if(
+        frontiers.begin(), frontiers.end(), [cursor, prompt_tokens](std::uint64_t frontier) {
+            return frontier > cursor && frontier < prompt_tokens;
+        }));
 }
 
 std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
@@ -205,7 +241,11 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
         base->rewrite_checkpoint = candidate;
     }
     const std::size_t cold_prefill_splits =
-        (base->capture_prefix_checkpoints ? 1ULL : 0ULL) +
+        (base->capture_prefix_checkpoints
+             ? checkpoint_prefill_splits(base->summary.prompt_tokens, 0, max_concurrency,
+                                         prefix_checkpoint_bytes(), pipeline_chunks,
+                                         prefill_chunk)
+             : 0ULL) +
         (base->vision_control != nullptr ? base->vision_control->items.size() : 0ULL) +
         (base->rewrite_checkpoint &&
                  base->rewrite_checkpoint->frontier < base->summary.prompt_tokens
@@ -391,7 +431,11 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
     }
 
     const std::size_t prefill_splits =
-        (plan->capture_prefix_checkpoints ? 1ULL : 0ULL) +
+        (plan->capture_prefix_checkpoints
+             ? checkpoint_prefill_splits(plan->summary.prompt_tokens, plan->reuse_base,
+                                         max_concurrency, prefix_checkpoint_bytes(),
+                                         pipeline_chunks, prefill_chunk)
+             : 0ULL) +
         (plan->vision ? plan->vision->uses.size() : 0ULL) +
         (plan->rewrite_checkpoint_capture &&
                  plan->rewrite_checkpoint_capture->frontier < plan->summary.prompt_tokens

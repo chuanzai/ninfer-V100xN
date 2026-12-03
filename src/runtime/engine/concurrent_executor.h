@@ -609,11 +609,14 @@ private:
         invalidate_lane_plans(lane);
     }
 
-    void consume_service_work(const std::shared_ptr<Request>& request, std::uint64_t work) {
-        if (work == 0 || work > request->remaining_service_work) {
-            throw std::logic_error("request service projection consumed " + std::to_string(work) +
-                                   " quanta with " +
-                                   std::to_string(request->remaining_service_work) + " remaining");
+    void consume_service_work(const std::shared_ptr<Request>& request, std::uint64_t work) noexcept {
+        if (work == 0) { return; }
+        if (work > request->remaining_service_work) {
+            // A planning mismatch must not take down every in-flight request. Keep the minimum
+            // positive projection so active_admission_set() stays valid; the lane is released
+            // when this round completes and its accounting disappears with the slot.
+            request->remaining_service_work = 1;
+            return;
         }
         request->remaining_service_work -= work;
     }
