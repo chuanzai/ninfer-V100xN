@@ -57,10 +57,15 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
                                      std::uint32_t reuse_base, std::uint32_t prefill_chunk,
                                      std::size_t prefill_splits) noexcept {
     const std::uint32_t suffix = summary.prompt_tokens - reuse_base;
+    // Even a fully reused prefix can still require extra prefill steps (checkpoint capture,
+    // vision spans, rewrite capture). They each consume one service quantum in
+    // resolve_prefill_step(), so prefill_splits must be counted here as well; otherwise the
+    // plan under-reserves and the engine trips fail_all() near the end of a long decode.
     const std::uint64_t prefill_units =
-        suffix == 0
-            ? 1ULL
-            : 1ULL + (static_cast<std::uint64_t>(suffix) - 1ULL) / prefill_chunk + prefill_splits;
+        1ULL +
+        (suffix == 0 ? 0ULL
+                     : (static_cast<std::uint64_t>(suffix) - 1ULL) / prefill_chunk) +
+        prefill_splits;
     const std::uint64_t decode_units =
         summary.effective_output_tokens == 0 ? 0ULL : summary.effective_output_tokens - 1ULL;
     return prefill_units + decode_units;
