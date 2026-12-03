@@ -636,14 +636,14 @@ int test_rewrite_checkpoint_trace() {
         chat_message(ninfer::ChatRole::User, "question"), first,
         chat_message(ninfer::ChatRole::Tool, "result one"), second,
         chat_message(ninfer::ChatRole::Tool, "result two")};
-    const fi::RenderedChat open    = render_chat(tool_loop);
-    const std::size_t first_header = open.text.find(assistant_header);
+    const fi::RenderedChat open     = render_chat(tool_loop);
+    const std::size_t final_header  = open.text.rfind(assistant_header);
     int failures =
-        check(first_header != std::string::npos && open.rewrite_checkpoint &&
+        check(final_header != std::string::npos && open.rewrite_checkpoint &&
                   open.rewrite_checkpoint->kind ==
                       ninfer::targets::qwen3_6::RewriteCheckpointKind::TurnClosure &&
-                  open.rewrite_checkpoint->offset == first_header + assistant_header.size(),
-              "tool loop did not retain its first assistant turn-closure boundary");
+                  open.rewrite_checkpoint->offset == final_header + assistant_header.size(),
+              "tool loop did not place turn-closure at the current generation opener");
 
     fi::ChatRenderOptions preserve;
     preserve.preserve_thinking         = true;

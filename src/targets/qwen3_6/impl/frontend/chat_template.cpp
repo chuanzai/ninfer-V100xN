@@ -352,6 +352,15 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
 
     const long last_query_index  = last_real_user_query(messages);
     const bool preserve_thinking = options.preserve_thinking.value_or(effort_template);
+    // In a tool loop the tool results are Tool messages, so last_real_user_query() keeps
+    // pointing at the original question. A TurnClosure placed at the first assistant after
+    // that question would stay frozen while every subsequent turn appends more tool results;
+    // runtime then reuses that stale frontier instead of the growing prompt frontier. For
+    // such trajectories place TurnClosure at the current generation opener instead, which
+    // advances with the prompt. Plain multi-turn chats keep the original boundary.
+    const bool tool_loop_after_query = std::any_of(
+        messages.begin() + static_cast<std::ptrdiff_t>(last_query_index) + 1, messages.end(),
+        [](const ChatMessage& message) { return message.role == ChatRole::Tool; });
     std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
 
     int image_count = 0;
@@ -404,7 +413,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
 
         const bool keep_thinking = preserve_thinking || (static_cast<long>(i) > last_query_index);
         rendered += "<|im_start|>assistant\n";
-        if (!preserve_thinking && !rewrite_checkpoint && static_cast<long>(i) > last_query_index) {
+        if (!preserve_thinking && !rewrite_checkpoint && !tool_loop_after_query &&
+            static_cast<long>(i) > last_query_index) {
             rewrite_checkpoint = RewriteCheckpointByteSpec{
                 .kind = RewriteCheckpointKind::TurnClosure, .offset = rendered.size()};
         }
