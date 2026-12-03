@@ -768,6 +768,20 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             .bridge_rope = prompt_rope_position(prompt, prompt_tokens - 1),
             .proposal_extent = initial_mtp_extent};
     }
+    // Decide which retained state images survive this request *before* any reuse branch
+    // truncates the resident ledger to `base`. An image beyond `base` is only stale when its
+    // token prefix diverged from the incoming prompt; in an agent loop the selected base is
+    // often an old TurnClosure frontier that never advances, and every later image would
+    // otherwise be discarded there, pinning reuse at that frontier forever.
+    std::vector<bool> keep_checkpoint(sequence.prefix_checkpoints.size(), false);
+    if (sequence.retained) {
+        for (std::size_t i = 0; i < sequence.prefix_checkpoints.size(); ++i) {
+            const std::uint32_t frontier = sequence.prefix_checkpoints[i].frontier;
+            keep_checkpoint[i] = frontier <= base ||
+                qwen3_6::detail::prefix_matches(prompt, sequence.ledger,
+                                                sequence.prefix_identity, frontier);
+        }
+    }
     sequence.retained = false;
     sequence.archived_snapshot.reset();
     sequence.history_enabled = request_plan.capture_prefix_checkpoints;
@@ -874,10 +888,13 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             throw std::logic_error("request plan has an invalid prefix reuse path");
         }
 
-        // KV after the selected frontier will be overwritten by the new suffix. Images
-        // of that old branch must not be matched against the replacement token ledger.
-        for (auto& checkpoint : sequence.prefix_checkpoints) {
-            if (checkpoint.frontier > base) { checkpoint.frontier = 0; }
+        // Images captured from a diverged old branch must not be matched against the
+        // replacement token ledger. keep_checkpoint was computed while the full resident
+        // ledger was still available (see above), since each reuse branch truncates it.
+        for (std::size_t i = 0; i < sequence.prefix_checkpoints.size(); ++i) {
+            if (!keep_checkpoint[i] && sequence.prefix_checkpoints[i].frontier > 0) {
+                sequence.prefix_checkpoints[i].frontier = 0;
+            }
         }
         if (sequence.rewrite_checkpoint.valid && sequence.rewrite_checkpoint.frontier > base &&
             request_plan.rewrite_checkpoint_action == RewriteCheckpointAction::DeferCapture) {
