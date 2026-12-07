@@ -7,12 +7,14 @@
 #include "serve/translate.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ninfer::serve {
@@ -347,6 +349,27 @@ void check_host_memory(std::uint64_t required) {
         break;
     }
 }
+
+// 模型偶尔把工具调用写进思考通道而不是正文（Qwen 的 <tool_call> 语法）。
+// 只解析正文会让整轮调用悄悄丢掉；这里只在"调用贴着思考末尾、且能完整解析"
+// 时兜底：把这段从 reasoning 摘掉，转成真正的 tool_calls。
+void recover_tool_calls_from_reasoning(GenerationOutcome& outcome,
+                                       const PreparedRequest& prepared) {
+    constexpr std::string_view kOpen = "<tool_call>";
+    const std::size_t open           = outcome.reasoning.rfind(kOpen);
+    if (open == std::string::npos) { return; }
+    ParsedToolCallOutput parsed =
+        parse_qwen_tool_call_output(outcome.reasoning.substr(open),
+                                    prepared.tool_name_max_length,
+                                    prepared.tool_parameter_encodings);
+    if (!parsed.is_tool_call_response || parsed.tool_calls.empty()) { return; }
+    // 调用之后还跟着别的文字就不动它，宁可留着也不猜。
+    for (const char c : parsed.content) {
+        if (std::isspace(static_cast<unsigned char>(c)) == 0) { return; }
+    }
+    outcome.reasoning.erase(open);
+    outcome.tool_calls = std::move(parsed.tool_calls);
+}
 } // namespace
 
 ModelResidency GenerationService::model_residency() const {
@@ -586,6 +609,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
                                         prepared.tool_parameter_encodings);
         outcome.text = std::move(parsed.content);
         if (parsed.is_tool_call_response) { outcome.tool_calls = std::move(parsed.tool_calls); }
+        if (outcome.tool_calls.empty()) {
+            recover_tool_calls_from_reasoning(outcome, prepared);
+        }
     }
     if (output_sink) {
         outcome.streamed_content_bytes = output_sink->finish(outcome.text);
