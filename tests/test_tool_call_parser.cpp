@@ -263,8 +263,64 @@ int test_unclosed_nested_calls() {
     return 0;
 }
 
-} // namespace
+int test_schema_typed_scalars() {
+    ninfer::serve::ToolParameterEncodings encodings;
+    ninfer::serve::ToolDefinition edit;
+    edit.name = "edit_file";
+    edit.definition_json =
+        R"({"type":"function","function":{"name":"edit_file","parameters":)"
+        R"({"type":"object","properties":{"path":{"type":"string"},)"
+        R"("replace_all":{"type":"boolean"},"count":{"type":"integer"},)"
+        R"("marker":{"type":"null"}},"required":["path"]}}})";
+    encodings.add(edit);
 
+    const std::string text = "<tool_call>\n<function=edit_file>\n"
+                             "<parameter=path>\nTrue\n</parameter>\n"
+                             "<parameter=replace_all>\nTrue\n</parameter>\n"
+                             "<parameter=count>\n2\n</parameter>\n"
+                             "<parameter=marker>\nNone\n</parameter>\n"
+                             "</function>\n</tool_call>";
+    const auto parsed = ninfer::serve::parse_qwen_tool_call_output(text, 64, encodings);
+
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "typed scalars parsed as tool response");
+    if (parsed.tool_calls.size() != 1) { return failures + fail("typed scalars: one call"); }
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    // A string-admitting parameter keeps its literal text even when it spells True.
+    failures += check(args.at("path") == "True", "string parameter keeps Python spelling");
+    failures += check(args.at("replace_all") == true, "boolean parameter decoded from True");
+    failures += check(args.at("replace_all").is_boolean(), "boolean parameter stays a boolean");
+    failures += check(args.at("count") == 2, "integer parameter decoded");
+    failures += check(args.at("marker").is_null(), "null parameter decoded from None");
+
+    const std::string false_text = "<tool_call>\n<function=edit_file>\n"
+                                   "<parameter=path>\n/tmp/a\n</parameter>\n"
+                                   "<parameter=replace_all>\nFalse\n</parameter>\n"
+                                   "</function>\n</tool_call>";
+    const auto false_parsed = ninfer::serve::parse_qwen_tool_call_output(false_text, 64, encodings);
+    if (false_parsed.tool_calls.size() != 1) {
+        return failures + fail("typed scalars: False call not parsed");
+    }
+    const Json false_args = Json::parse(false_parsed.tool_calls[0].arguments_json);
+    failures += check(false_args.at("replace_all") == false, "boolean parameter decoded from False");
+    failures += check(false_args.at("replace_all").is_boolean(), "False stays a boolean");
+
+    // Without a schema the historical string behaviour is unchanged.
+    const auto untyped = ninfer::serve::parse_qwen_tool_call_output(
+        "<tool_call><function=edit_file><parameter=replace_all>True</parameter>"
+        "</function></tool_call>",
+        64);
+    failures += check(untyped.is_tool_call_response, "untyped literal still parses");
+    if (untyped.tool_calls.size() != 1) {
+        return failures + fail("typed scalars: untyped call not parsed");
+    }
+    const Json untyped_args = Json::parse(untyped.tool_calls[0].arguments_json);
+    failures += check(untyped_args.at("replace_all") == "True",
+                      "untyped literal stays a string");
+    return failures;
+}
+
+} // namespace
 int main() {
     int failures = 0;
     failures += test_single_call();
@@ -278,6 +334,7 @@ int main() {
     failures += test_quoted_opener_before_call();
     failures += test_malformed_and_ordinary_streams();
     failures += test_unclosed_nested_calls();
+    failures += test_schema_typed_scalars();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

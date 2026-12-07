@@ -471,6 +471,9 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.include_usage                 = request.include_usage;
     prepared.tool_capable                  = request.uses_tools() || request.has_tool_history();
     prepared.tool_name_max_length          = request.tool_name_max_length;
+    for (const ToolDefinition& tool : request.tools) {
+        prepared.tool_parameter_encodings.add(tool);
+    }
     const ResolvedPromptSemantics semantics =
         resolve_prompt_semantics(request, options_, prompt_capabilities_);
     prepared.enable_thinking                   = semantics.enable_thinking;
@@ -579,7 +582,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
 
     if (prepared.tool_capable) {
         ParsedToolCallOutput parsed =
-            parse_qwen_tool_call_output(outcome.text, prepared.tool_name_max_length);
+            parse_qwen_tool_call_output(outcome.text, prepared.tool_name_max_length,
+                                        prepared.tool_parameter_encodings);
         outcome.text = std::move(parsed.content);
         if (parsed.is_tool_call_response) { outcome.tool_calls = std::move(parsed.tool_calls); }
     }

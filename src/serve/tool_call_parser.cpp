@@ -56,6 +56,44 @@ bool valid_function_name(std::string_view name, std::size_t max_name_length) {
     return true;
 }
 
+std::string parameter_key(std::string_view tool, std::string_view parameter) {
+    std::string key(tool);
+    key.push_back('\x1f');
+    key.append(parameter);
+    return key;
+}
+
+// An absent or untyped declaration is treated as string-admitting: that keeps
+// the historical behaviour for schemas NInfer cannot read.
+bool schema_admits_string(const Json& property) {
+    if (!property.is_object()) { return true; }
+    const auto type = property.find("type");
+    if (type == property.end()) { return true; }
+    if (type->is_string()) { return type->get<std::string>() == "string"; }
+    if (type->is_array()) {
+        for (const Json& entry : *type) {
+            if (entry.is_string() && entry.get<std::string>() == "string") { return true; }
+        }
+        return false;
+    }
+    return true;
+}
+
+Json parse_parameter_value(const std::string& raw, bool admits_string) {
+    Json parsed = Json::parse(raw, nullptr, false);
+    if (!parsed.is_discarded()) { return parsed; }
+    // Qwen3.8 sometimes spells typed scalars in Python style. JSON has no such
+    // literals, so the strict decode above rejects them; forwarding the text as
+    // a string is what makes a boolean parameter fail the client's schema check.
+    // A string-admitting parameter keeps its raw text unchanged.
+    if (!admits_string) {
+        if (raw == "True") { return true; }
+        if (raw == "False") { return false; }
+        if (raw == "None") { return nullptr; }
+    }
+    return Json(raw);
+}
+
 std::string new_tool_call_id() {
     static thread_local std::mt19937_64 rng{std::random_device{}()};
     std::uniform_int_distribution<std::uint64_t> dist;
@@ -97,7 +135,8 @@ struct ParseContext {
 };
 
 bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name_length,
-                   ToolCall& out, ParseContext& context, unsigned nesting = 0) {
+                   ToolCall& out, ParseContext& context, const ToolParameterEncodings& encodings,
+                   unsigned nesting = 0) {
     if (nesting == 64) {
         context.nesting_limit = true;
         return false;
@@ -133,7 +172,8 @@ bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name
                 if (cached == context.nested_ends.end()) {
                     std::size_t end = pos;
                     ToolCall nested;
-                    if (!parse_call_at(text, end, max_name_length, nested, context, nesting + 1)) {
+                    if (!parse_call_at(text, end, max_name_length, nested, context, encodings,
+                                       nesting + 1)) {
                         if (context.nesting_limit) { return false; }
                         end = std::string_view::npos;
                     }
@@ -154,8 +194,7 @@ bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name
                 if (starts_with_at(text, after, kParamOpen) ||
                     consume_call_close(text, call_end)) {
                     const std::string raw = trim_ascii(text.substr(value_begin, pos - value_begin));
-                    Json parsed = Json::parse(raw, nullptr, false);
-                    args[key] = parsed.is_discarded() ? Json(raw) : std::move(parsed);
+                    args[key] = parse_parameter_value(raw, encodings.admits_string(name, key));
                     pos = after;
                     break;
                 }
@@ -177,8 +216,39 @@ ParsedToolCallOutput fallback(const std::string& text) {
 
 } // namespace
 
+void ToolParameterEncodings::add(const ToolDefinition& tool) {
+    if (tool.name.empty()) { return; }
+    const Json definition = Json::parse(tool.definition_json, nullptr, false);
+    if (definition.is_discarded() || !definition.is_object()) { return; }
+
+    const Json* parameters = nullptr;
+    const auto function    = definition.find("function");
+    if (function != definition.end() && function->is_object()) {
+        const auto found = function->find("parameters");
+        if (found != function->end()) { parameters = &*found; }
+    } else {
+        const auto found = definition.find("parameters");
+        if (found != definition.end()) { parameters = &*found; }
+    }
+    if (parameters == nullptr || !parameters->is_object()) { return; }
+
+    const auto properties = parameters->find("properties");
+    if (properties == parameters->end() || !properties->is_object()) { return; }
+    for (auto it = properties->begin(); it != properties->end(); ++it) {
+        admits_string_.emplace(parameter_key(tool.name, it.key()),
+                               schema_admits_string(it.value()));
+    }
+}
+
+bool ToolParameterEncodings::admits_string(std::string_view tool,
+                                           std::string_view parameter) const {
+    const auto found = admits_string_.find(parameter_key(tool, parameter));
+    return found == admits_string_.end() ? true : found->second;
+}
+
 ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
-                                                 std::size_t max_tool_name_length) {
+                                                 std::size_t max_tool_name_length,
+                                                 const ToolParameterEncodings& encodings) {
     std::size_t first = text.find(kToolOpen);
     while (first != std::string::npos && !is_call_open(text, first)) {
         first = text.find(kToolOpen, first + kToolOpen.size());
@@ -194,7 +264,7 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
         skip_ws(text, pos);
         if (pos >= text.size()) { break; }
         ToolCall call;
-        if (!parse_call_at(text, pos, max_tool_name_length, call, context)) {
+        if (!parse_call_at(text, pos, max_tool_name_length, call, context, encodings)) {
             return fallback(text);
         }
         call.id = new_tool_call_id();
