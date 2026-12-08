@@ -103,6 +103,12 @@ private:
     std::deque<RequestRow> requests_;
     LogTotals totals_;
     std::deque<HostSample> history_;
+    // Cumulative disk byte counters from the previous sample. Keeping them here
+    // lets the disk rate average over the whole polling interval instead of a
+    // short slice that misses bursts.
+    double disk_prev_at_          = 0;
+    double disk_prev_read_bytes_  = 0;
+    double disk_prev_write_bytes_ = 0;
     std::vector<double> throughput_decode_;
     std::vector<double> throughput_prefill_;
 };

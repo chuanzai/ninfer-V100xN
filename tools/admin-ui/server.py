@@ -195,34 +195,44 @@ def machine_info() -> dict:
     }
 
 
-def cpu_disk_sample(previous: tuple[int, int] | None) -> tuple[dict, tuple[int, int]]:
-    """Sample CPU utilisation and disk throughput from /proc on Linux hosts."""
+def cpu_disk_sample(
+    previous: tuple[float, int, int] | None,
+) -> tuple[dict, tuple[float, int, int] | None]:
+    """Sample CPU utilisation and disk throughput from /proc on Linux hosts.
+
+    CPU needs a sub-second window, so /proc/stat is read twice. Disk counters
+    are cumulative: the rate is the delta against the previous call divided by
+    the real elapsed time (a fixed 0.2 s divisor inflated it by the poll gap).
+    """
     command = (
         "A=$(awk '/^cpu /{t=0;for(i=2;i<=NF;i++)t+=$i;print t,$5+$6}' /proc/stat); "
         "sleep 0.2; B=$(awk '/^cpu /{t=0;for(i=2;i<=NF;i++)t+=$i;print t,$5+$6}' /proc/stat); "
-        "echo $A $B; awk '{r+=$6;w+=$10} END{print r*512,w*512}' /proc/diskstats"
+        "echo $A $B; "
+        "awk 'FILENAME ~ /\\/(loop|ram|zram|dm-|md)/{next}{r+=$3;w+=$7}"
+        "END{printf \"%.0f %.0f\", r*512, w*512}' /sys/block/*/stat 2>/dev/null"
     )
     result = remote(command, timeout=6)
     fields = result.stdout.split()
     if len(fields) < 6:
-        return {"cpu_pct": None, "disk_read_mb": None, "disk_write_mb": None}, previous or (0, 0)
+        return {"cpu_pct": None, "disk_read_mb": None, "disk_write_mb": None}, previous
     try:
         t1, i1, t2, i2 = (int(float(x)) for x in fields[:4])
         cpu_pct = 100.0 * (1 - (i2 - i1) / (t2 - t1)) if t2 > t1 else 0.0
         read, write = int(float(fields[4])), int(float(fields[5]))
-        if previous:
-            delta_t = 0.2
-            read_mb = max(0, read - previous[0]) / 1048576 / delta_t
-            write_mb = max(0, write - previous[1]) / 1048576 / delta_t
+        now = time.monotonic()
+        if previous and read >= previous[1] and write >= previous[2]:
+            delta_t = now - previous[0]
+            read_mb = (read - previous[1]) / 1048576 / delta_t if delta_t > 0.1 else 0.0
+            write_mb = (write - previous[2]) / 1048576 / delta_t if delta_t > 0.1 else 0.0
         else:
             read_mb = write_mb = 0.0
         return (
             {"cpu_pct": round(cpu_pct, 1), "disk_read_mb": round(read_mb, 2),
              "disk_write_mb": round(write_mb, 2)},
-            (read, write),
+            (now, read, write),
         )
     except (ValueError, ZeroDivisionError):
-        return {"cpu_pct": None, "disk_read_mb": None, "disk_write_mb": None}, previous or (0, 0)
+        return {"cpu_pct": None, "disk_read_mb": None, "disk_write_mb": None}, previous
 
 
 class HistoryStore:
@@ -237,7 +247,7 @@ class HistoryStore:
         self.samples: deque[dict] = deque(maxlen=maxlen)
         self.interval = interval
         self.lock = threading.Lock()
-        self.previous_disk: tuple[int, int] | None = None
+        self.previous_disk: tuple[float, int, int] | None = None
 
     def start(self) -> None:
         def loop() -> None:

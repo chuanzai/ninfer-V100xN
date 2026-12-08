@@ -294,13 +294,12 @@ void ConsoleApi::sample_host() {
     mem_stream >> mem_total >> mem_used;
     sample.ram_pct = mem_total > 0 ? mem_used * 100.0 / mem_total : 0;
 
-    // CPU and disk deltas over a short window. /proc is Linux-only; on other
-    // hosts these stay at zero rather than failing the whole overview.
+    // CPU needs a sub-second window, so /proc/stat is read twice around a short
+    // sleep. /proc is Linux-only: on other hosts this stays at zero rather than
+    // failing the whole overview.
     const std::string cpu_before = capture("awk '/^cpu /{t=0;for(i=2;i<=NF;i++)t+=$i;print t,$5+$6}' /proc/stat 2>/dev/null");
-    const std::string disk_before = capture("awk '{r+=$6;w+=$10}END{print r*512,w*512}' /proc/diskstats 2>/dev/null");
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const std::string cpu_after = capture("awk '/^cpu /{t=0;for(i=2;i<=NF;i++)t+=$i;print t,$5+$6}' /proc/stat 2>/dev/null");
-    const std::string disk_after = capture("awk '{r+=$6;w+=$10}END{print r*512,w*512}' /proc/diskstats 2>/dev/null");
 
     std::istringstream c0(cpu_before), c1(cpu_after);
     double t0 = 0, i0 = 0, t1 = 0, i1 = 0;
@@ -310,16 +309,39 @@ void ConsoleApi::sample_host() {
         sample.cpu_pct = 100.0 * (1.0 - (i1 - i0) / (t1 - t0));
     }
 
-    std::istringstream d0(disk_before), d1(disk_after);
-    double r0 = 0, w0 = 0, r1 = 0, w1 = 0;
-    d0 >> r0 >> w0;
-    d1 >> r1 >> w1;
-    sample.disk_read_mb  = std::max(0.0, r1 - r0) / 1048576.0 / 0.2;
-    sample.disk_write_mb = std::max(0.0, w1 - w0) / 1048576.0 / 0.2;
+    // Disk counters are cumulative, so one read per sample diffed against the
+    // previous sample covers the whole polling interval. A 200 ms slice used to
+    // sit inside a 3 s poll and missed every burst, which rendered as a constant
+    // 0 MB/s. /sys/block lists whole disks only (no partitions) and loop/dm/md
+    // stacking layers are skipped, so the same I/O is not counted twice.
+    const double disk_at = now_seconds();
+    const std::string disk_stat = capture(
+        "awk 'FILENAME ~ /\\/(loop|ram|zram|dm-|md)/{next}{r+=$3;w+=$7}"
+        "END{printf \"%.0f %.0f\\n\", r*512, w*512}' /sys/block/*/stat 2>/dev/null");
+    double r1 = 0, w1 = 0;
+    {
+        std::istringstream disk_stream(disk_stat);
+        disk_stream >> r1 >> w1;
+    }
     read_pcie_throughput(sample.pcie_rx_mb, sample.pcie_tx_mb);
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // A concurrent poll may have finished while this one was collecting;
+        // drop this sample instead of pushing a duplicate with a near-zero
+        // interval, which would show up as a rate spike.
+        if (!history_.empty() && disk_at - history_.back().at < 2.0) {
+            return;
+        }
+        const double elapsed = disk_at - disk_prev_at_;
+        if (disk_prev_at_ > 0 && elapsed > 0.1 &&
+            r1 >= disk_prev_read_bytes_ && w1 >= disk_prev_write_bytes_) {
+            sample.disk_read_mb  = (r1 - disk_prev_read_bytes_) / 1048576.0 / elapsed;
+            sample.disk_write_mb = (w1 - disk_prev_write_bytes_) / 1048576.0 / elapsed;
+        }
+        disk_prev_at_          = disk_at;
+        disk_prev_read_bytes_  = r1;
+        disk_prev_write_bytes_ = w1;
         history_.push_back(sample);
         if (history_.size() > 90) {
             history_.pop_front();

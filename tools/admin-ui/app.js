@@ -351,7 +351,7 @@
       metricCard("power", "功耗"),
       metricCard("pcie", "PCIe"),
       metricCard("cpu", "CPU"),
-      metricCard("disk", "磁盘读取"),
+      metricCard("disk", "磁盘 I/O"),
     ].join("");
 
     const gpus = ov.machine?.gpus || [];
@@ -426,11 +426,17 @@
     setMetric("cpu", cpu ? fmtNum(cpu, 0) : null, "%",
       ov.hardware_static?.threads ? `${ov.hardware_static.threads} 线程` : "");
     sparkline("sp-cpu", hist.cpu_pct, 100);
-    const read = lastNonZero(hist.disk_read_mb);
-    const write = lastNonZero(hist.disk_write_mb);
-    setMetric("disk", read ? fmtNum(read, read < 10 ? 1 : 0) : null, "MB/s",
-      write ? `写入 ${fmtNum(write, 1)} MB/s` : "", "info");
-    sparkline("sp-disk", hist.disk_read_mb);
+    // 磁盘空闲时读数就是 0，这是有效数据而不是缺失；只有一次采样都没有才显示「—」。
+    // 空闲磁盘的量级在 KB/s，MB 保留一位会把读数抹成 0.0，所以小于 1 MB/s 给两位。
+    const diskRead = Array.isArray(hist.disk_read_mb) ? hist.disk_read_mb : [];
+    const diskWrite = Array.isArray(hist.disk_write_mb) ? hist.disk_write_mb : [];
+    const rate = (v) => fmtNum(v, v < 1 ? 2 : v < 10 ? 1 : 0);
+    const read = diskRead.length ? (Number(diskRead[diskRead.length - 1]) || 0) : null;
+    const write = diskWrite.length ? (Number(diskWrite[diskWrite.length - 1]) || 0) : null;
+    setMetric("disk", read == null ? null : rate(read), "MB/s",
+      read == null ? "" : read === 0 && write === 0 ? "空闲" : `写入 ${rate(write)} MB/s`,
+      "info");
+    sparkline("sp-disk", diskRead.map((v, i) => Math.max(Number(v) || 0, Number(diskWrite[i]) || 0)));
   }
 
   function updateThroughputHead(decode, prefill, avgDecode, avgPrefill, state) {
