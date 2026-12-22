@@ -1124,18 +1124,26 @@ public:
         if(!optimized_proposals_)return;
         if(!mtp_ || frontier_ || pending_)throw std::logic_error("draft vocabulary changes require an empty Qwen4 request frontier");
         std::vector<std::uint32_t> frequency(Config::vocabulary,0);
-        for(int id:prompt){if(id<0 || id>=Config::vocabulary)throw std::invalid_argument("draft vocabulary token outside checkpoint");++frequency[id];}
+        const int cjk_mode=draft_cjk_vocab_mode();
+        bool prompt_has_cjk=false;
+        for(int id:prompt){
+            if(id<0 || id>=Config::vocabulary)throw std::invalid_argument("draft vocabulary token outside checkpoint");
+            ++frequency[id];
+            if(!prompt_has_cjk && cjk_mode>=2 && is_draft_cjk_token(id))prompt_has_cjk=true;
+        }
+        const bool cjk_tokens=cjk_mode==1 || (cjk_mode>=2 && prompt_has_cjk);
+        const auto draft_cjk=[&](int id){return cjk_tokens && is_draft_cjk_token(id);};
         std::array<std::vector<int>,4> selected;
         const int shard=Config::vocabulary/ranks_;
         int width=32;
         for(int r=0;r<ranks_;++r){
             auto& ids=selected[r];
             for(int row=0;row<shard;++row){const int id=Config::head_token(r,row,ranks_,early_verify_);
-                if(id<common_proposal_tokens || (id>=248044 && id<=248076) || is_draft_cjk_token(id) || frequency[id])ids.push_back(id);
+                if(id<common_proposal_tokens || (id>=248044 && id<=248076) || draft_cjk(id) || frequency[id])ids.push_back(id);
             }
             if(ids.empty())ids.push_back(Config::head_token(r,0,ranks_,early_verify_));
             std::sort(ids.begin(),ids.end(),[&](int a,int b){
-                const auto priority=[&](int id){return id<common_proposal_tokens || (id>=248044 && id<=248076) || is_draft_cjk_token(id);};
+                const auto priority=[&](int id){return id<common_proposal_tokens || (id>=248044 && id<=248076) || draft_cjk(id);};
                 if(priority(a)!=priority(b))return priority(a)>priority(b);
                 if(frequency[a]!=frequency[b])return frequency[a]>frequency[b];return a<b;
             });
