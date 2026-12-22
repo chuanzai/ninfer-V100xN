@@ -1,3 +1,5 @@
+#include "ninfer/memory_plan.h"
+#include <nlohmann/json.hpp>
 #include "product/load_progress/load_progress.h"
 #include "serve/console_log.h"
 #include "serve/generation_service.h"
@@ -40,12 +42,25 @@ std::string format_bytes(std::size_t bytes) {
 
 int main(int argc, char** argv) {
     try {
+        const bool estimate = argc > 2 && std::string_view(argv[1]) == "--estimate-memory";
+        if (estimate) { --argc; ++argv; }
         const ninfer::serve::ServeOptions options = ninfer::serve::parse_serve_options(argc, argv);
         if (options.help_requested) {
             std::cout << ninfer::serve::serve_usage_text(argv[0]);
             return 0;
         }
 
+        if (estimate) {
+            const auto plan = ninfer::estimate_qwen4_memory(ninfer::serve::make_engine_options(options));
+            nlohmann::json rows = nlohmann::json::array();
+            for (int rank = 0; rank < plan.tp; ++rank) {
+                const auto& row = plan.devices[rank];
+                rows.push_back({{"weights", row.weights_bytes}, {"kv", row.kv_pool_bytes},
+                                {"state", row.sequence_bytes - row.kv_pool_bytes}, {"workspace", row.workspace_bytes}});
+            }
+            std::cout << rows.dump() << '\n';
+            return 0;
+        }
         using Clock = std::chrono::steady_clock;
         ninfer::serve::HttpServer server(options);
         if (!server.bind()) {

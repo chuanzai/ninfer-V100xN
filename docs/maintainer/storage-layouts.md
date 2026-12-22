@@ -11,19 +11,25 @@ The storage registry contains exactly these identities:
 
 | Identity | Kind | Compatible numeric formats | Logical shape | Object alignment |
 |---|---|---|---|---:|
-| `contiguous-le-v1` | tensor layout | `BF16`, `FP32`, `I32` | rank `0..16` | 256 bytes |
+| `contiguous-le-v1` | tensor layout | `BF16`, `FP16`, `FP32`, `I32`, `I64`, `U8`, `FP8_E4M3FN` | rank `0..16` | 256 bytes |
 | `row-split-k128-v1` | tensor layout | `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S` | rank 2 `[N,K]` | 256 bytes |
 | `blockscale-k16-m128x4-v1` | tensor layout | `NVFP4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row-scale-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | rank 2 `[N,K]` | 256 bytes |
+| `volta-qpn-n32-k128-v1` | tensor layout | `FP8_E4M3FN_ROW_BF16S` | rank 2 `[N,K]`, N32/K128 tiles | 256 bytes |
 | `blockscale-m128-k128-v1` | tensor layout | `FP8_E4M3FN_BLOCK128_BF16S` | rank 2 `[N,K]`, both divisible by 128 | 256 bytes |
 | `ggml-k256-v1` | tensor layout | `GGML_K` | rank 2 `[N,K]`, `K % 256 == 0` | 256 bytes |
+| `volta-w8-n32k16-v1` | tensor layout | `W8G128_F16S` | rank 2 `[N,K]`, `N % 32 == 0`, `K % 128 == 0` | 256 bytes |
+| `volta-w8-row-k8-v1` | tensor layout | `W8G128_F16S` | rank 2 `[N,K]`, `K % 128 == 0` | 256 bytes |
+| `volta-w8-n8-k16-v1` | tensor layout | `W8G128_F16S` | rank 2 `[N,K]`, `N % 8 == 0`, `K % 128 == 0` | 256 bytes |
 | `raw-bytes-v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These are closed identities, not templates. A format/layout combination not present in the table is
 unsupported. In particular, a direct format cannot use a quantized layout, grouped
 signed-integer formats cannot use `contiguous-le-v1`, and `NVFP4` cannot use
-`row-split-k128-v1`. `FP8_E4M3FN_ROW_BF16S` can use only `row-scale-v1`; a bare E4M3FN code plane
-is not a compatible direct tensor.
+`row-split-k128-v1`. `FP8_E4M3FN_ROW_BF16S` uses `row-scale-v1` or the explicitly registered
+`volta-qpn-n32-k128-v1` physical layout.
+The distinct direct `FP8_E4M3FN` format carries only original code words and no
+implicit row scales. Target-owned semantic consumers explicitly bind any companion multiplier.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
 plane offsets and padding belong to the selected layout. Inter-object padding belongs to the
@@ -37,6 +43,16 @@ align_up(x, a) = ceil_div(x, a) * a
 
 All formula inputs and intermediate results are nonnegative integers. The container implementation
 must reject a shape or calculation that cannot be represented by its file-offset and size types.
+
+Direct contiguous tensors additionally admit startup slicing of an interior
+logical dimension. Selected ascending, disjoint ranges concatenate inside each
+outer row; the trailing dimensions keep their original byte order. This is a
+pure selection of original words, with no new on-disk layout. A single range is
+represented by one `PlaneCopy` with a source row stride and repetition count;
+destination rows are tightly packed. Multiple ranges retain outer-row order.
+The loader splits repeated rows at staging-buffer boundaries and counts only
+selected bytes in H2D statistics. Qwen4 uses this for intermediate TP slices of
+its native expert code/scale and BF16 banks.
 
 ## 2. `contiguous-le-v1`
 
@@ -65,8 +81,12 @@ Words are serialized least-significant byte first:
 | Format | Bytes per element | Stored word |
 |---|---:|---|
 | `BF16` | 2 | the exact 16-bit bfloat16 logical word, little-endian |
+| `FP16` | 2 | the exact 16-bit IEEE-754 binary16 logical word, little-endian |
 | `FP32` | 4 | the exact 32-bit IEEE-754 binary32 logical word, little-endian |
 | `I32` | 4 | the exact 32-bit two's-complement logical word, little-endian |
+| `I64` | 8 | the exact 64-bit two's-complement logical word, little-endian |
+| `U8` | 1 | the exact unsigned byte |
+| `FP8_E4M3FN` | 1 | the exact E4M3FN code byte; no embedded scale |
 
 Signed zero, subnormal, infinity, NaN payload, and integer-word behavior are determined by the
 numeric-format contract. The layout only preserves the word bits.
@@ -392,3 +412,69 @@ copies the corresponding scale rows. Column slicing accepts one contiguous range
 128-column-aligned boundaries, slicing each code row and each scale row together.
 Neither operation changes codes or scale words. The execution view uses
 `QuantLayout::BlockScale128`, `group=128`, BF16 scales and `scale_ne={K/128,N/128}`.
+
+## 10. `volta-w8-n32k16-v1`
+
+`W8G128_F16S` stores biased signed eight-bit codes and a little-endian binary16
+multiplier per row and 128 input columns. For positive `[N,K]`, require N divisible
+by 32 and K divisible by 128. The `N*K`-byte code plane contains
+`[N/32,K/16,32,16]` tiles. Integer row `r` has Volta lane
+`r%4 + (r/8%4)*4 + (r/4%2)*16`. In each group of eight columns the stored
+order is `[0,4,1,5,2,6,3,7]`. The scale plane starts immediately after codes
+and contains `N*(K/128)` words in logical row/group order. The represented
+value is `(code-128)*scale`. The complete tensor has 256-byte alignment.
+
+Row slicing accepts ascending, disjoint whole N32 tiles. It concatenates
+their unchanged code tiles and matching logical scale rows into one local
+payload. K-axis slicing is unsupported. The execution view has
+`QuantLayout::VoltaW8N32K16`, `group=128` and FP16 scales.
+
+## 11. `volta-w8-row-k8-v1`
+
+This layout uses the same `W8G128_F16S` numeric format. For positive
+`[N,K]` with K divisible by 128, the code plane contains N consecutive
+K-byte rows, each with column order `[0,4,1,5,2,6,3,7]` within every K8.
+The scale plane, extent and 256-byte alignment match
+`volta-w8-n32k16-v1`. Row slicing accepts disjoint ascending whole rows
+and copies their code and scale planes. A K slice selects one contiguous
+range of complete K128 groups. Its two plane copies traverse the same
+group range in every row at the parent's code and scale row strides.
+The execution view uses `QuantLayout::VoltaW8RowK8`.
+
+## 12. `volta-w8-n8-k16-v1`
+
+The `N*K` code bytes form contiguous `[N/8,K/16,8,16]` tiles. Each
+physical K16 fragment contains two K8 groups ordered as in
+`volta-w8-row-k8-v1`. The eight rows of a tile remain in logical order.
+The trailing FP16 scales retain logical `[N,K/128]` order.
+
+Row slices concatenate ascending disjoint whole N8 tiles and their scale
+rows. A contiguous K slice accepts complete K128 groups and copies the
+selected K16 intervals from every N8 tile. It slices the same K128 groups
+in the separate scale plane. The execution view uses
+`QuantLayout::VoltaW8N8K16`.
+
+
+## 13. `volta-qpn-n32-k128-v1`
+
+This layout stores finite E4M3FN codes and one original BF16 row multiplier,
+with positive N divisible by32 and K divisible by128. Its plane extents and
+scale placement match `row-scale-v1`. Codes occupy physical
+`[N/32,K/128,8,32,16]`. For logical row n and column k:
+
+```text
+r = n % 8
+q = (n % 32) / 8
+lane = (r & 3) | (q << 2) | ((r & 4) << 2)
+code_offset = (((n/32 * (K/128) + k/128)*8 + (k%128)/16)*32 + lane)*16 + k%16
+scale_offset = align_up(N*K,256) + 2*n
+```
+
+Integer divisions in this formula truncate. Row slicing concatenates complete
+N32 tiles and their unchanged scale rows; ascending disjoint ranges are allowed.
+Column slicing accepts one complete K128 range, copies its code blocks within
+every N32 tile and retains every BF16 row scale. Both produce standalone tensors
+of this same layout without decoding or requantization. The execution view uses
+`QuantLayout::VoltaQpnPrepacked`; this descriptor explicitly distinguishes it
+from row-major FP8 bytes. The codec preserves both signed zeros and every finite
+E4M3FN subnormal. Source quantization belongs to the target converter.

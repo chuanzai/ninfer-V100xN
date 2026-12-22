@@ -189,12 +189,17 @@ std::int32_t vision_attention_volta_flash_staged_rows(std::int32_t patches) {
     return std::min(patches, kVisionFlashQBlockPatches);
 }
 
-std::size_t vision_attention_volta_flash_meta_elements(std::int32_t patches) {
-    const VisionFlashConfig& c = vision_flash_config();
+std::size_t vision_attention_volta_flash_meta_elements(std::int32_t patches, bool host_estimate) {
+    // A V100 has 80 SMs and at most 32 resident blocks per SM.
+    int occupancy = 80 * 32;
+    if (!host_estimate) {
+        const auto& config = vision_flash_config();
+        occupancy = config.blocks_per_sm * config.nsm;
+    }
     const int rows             = vision_attention_volta_flash_staged_rows(patches);
     const int ntiles_x         = (rows + kNcols1 - 1) / kNcols1;
     const int ntiles_dst       = ntiles_x * kVisionHeads;
-    const int nblocks          = std::max(c.blocks_per_sm * c.nsm, ntiles_dst);
+    const int nblocks          = std::max(occupancy, ntiles_dst);
     return static_cast<std::size_t>(nblocks) * kNcols * (2 + kPaddedHeadDim / 2);
 }
 
@@ -202,7 +207,7 @@ void vision_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
                                          const std::int32_t* segment_bounds, std::int32_t segments,
                                          Tensor& q_f32, Tensor& k_f16, Tensor& v_f16,
                                          Tensor& out_f32, Tensor& dst_meta, Tensor& out,
-                                         cudaStream_t stream) {
+                                         cudaStream_t stream,int first,int rows) {
     const VisionFlashConfig& c = vision_flash_config();
 
     const std::int32_t patches = q.ne[2];
@@ -302,8 +307,9 @@ void vision_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
     for (std::int32_t segment = 0; segment < segments; ++segment) {
         const std::int32_t begin = segment_bounds[segment];
         const std::int32_t keys  = segment_bounds[segment + 1] - begin;
-        for (std::int32_t offset = 0; offset < keys; offset += kVisionFlashQBlockPatches) {
-            const std::int32_t queries = std::min(kVisionFlashQBlockPatches, keys - offset);
+        const auto end=rows<0?keys:std::min(keys,first+rows-begin);
+        for (std::int32_t offset = std::max(0,first-begin); offset < end; offset += kVisionFlashQBlockPatches) {
+            const std::int32_t queries = std::min(kVisionFlashQBlockPatches, end - offset);
             launch_block(begin, keys, begin + offset, queries);
         }
     }

@@ -10,6 +10,9 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#ifdef NINFER_WEBP
+#include <webp/decode.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -166,7 +169,7 @@ std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
 
 class Decoder {
 public:
-    Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels)
+    Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels,bool still=false)
         : max_decoded_pixels_(max_decoded_pixels) {
         try {
             format_ = avformat_alloc_context();
@@ -186,10 +189,15 @@ public:
             int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
             format_              = raw;
             if (rc < 0) { throw std::invalid_argument("failed to open media: " + av_error(rc)); }
-            if ((rc = avformat_find_stream_info(format_, nullptr)) < 0) {
+            // The PNG pipe demuxer already identifies a single still image.
+            // Probing its dimensions here would decode the same pixels twice.
+            const bool png = still && format_->nb_streams==1 &&
+                format_->streams[0]->codecpar->codec_id==AV_CODEC_ID_PNG &&
+                std::strcmp(format_->iformat->name,"png_pipe")==0;
+            if (!png && (rc = avformat_find_stream_info(format_, nullptr)) < 0) {
                 throw std::invalid_argument("failed to inspect media: " + av_error(rc));
             }
-            stream_index_ = av_find_best_stream(format_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+            stream_index_ = png ? 0 : av_find_best_stream(format_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
             if (stream_index_ < 0) {
                 throw std::invalid_argument("media has no decodable video stream");
             }
@@ -290,6 +298,13 @@ public:
         const bool alpha = composite_alpha && descriptor != nullptr &&
                            (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         const AVPixelFormat destination_format = alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+        if (orientation==1 && frame->format==AV_PIX_FMT_RGB24 && !alpha) {
+            const std::size_t stride=static_cast<std::size_t>(width)*3;
+            out.rgb.resize(stride*height);
+            for(int y=0;y<height;++y)
+                std::memcpy(out.rgb.data()+y*stride,frame->data[0]+std::ptrdiff_t(y)*frame->linesize[0],stride);
+            return out;
+        }
         AvImageBuffer converted(width, height, destination_format);
         sws_ = sws_getCachedContext(sws_, width, height, static_cast<AVPixelFormat>(frame->format),
                                     width, height, destination_format, SWS_POINT, nullptr, nullptr,
@@ -461,7 +476,27 @@ std::vector<int> sample_indices(int total, double source_fps, double target_fps,
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
-    Decoder decoder(bytes, policy.max_decoded_pixels);
+#ifdef NINFER_WEBP
+    // Simple, nonanimated VP8L images already contain RGB samples.
+    if (bytes.size()>=25 && std::memcmp(bytes.data(),"RIFF",4)==0 &&
+        std::memcmp(bytes.data()+8,"WEBPVP8L",8)==0) {
+        WebPBitstreamFeatures info{};
+        if(WebPGetFeatures(bytes.data(),bytes.size(),&info)==VP8_STATUS_OK &&
+           info.format==2 && !info.has_animation && !info.has_alpha){
+            if(std::uint64_t(info.width)*info.height>policy.max_decoded_pixels)
+                throw Error(ErrorKind::BudgetExceeded,"decoded media pixels exceed processor limit");
+            Image image;
+            image.width=info.width;
+            image.height=info.height;
+            image.rgb.resize(std::size_t(info.width)*info.height*3);
+            if(!WebPDecodeRGBInto(bytes.data(),bytes.size(),image.rgb.data(),image.rgb.size(),info.width*3))
+                throw std::invalid_argument("invalid lossless WebP frame");
+            if(policy.checkpoint)policy.checkpoint();
+            return image;
+        }
+    }
+#endif
+    Decoder decoder(bytes, policy.max_decoded_pixels,true);
     int orientation = exif_orientation(bytes);
     if (orientation == 1) {
         orientation = orientation_from_rotation(rotation_of(decoder.stream()));

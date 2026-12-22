@@ -19,7 +19,7 @@ namespace ninfer::ops {
 [[nodiscard]] std::size_t vision_attention_workspace_capacity_bytes(std::int32_t min_patches,
                                                                     std::int32_t max_patches,
                                                                     std::int32_t min_segments,
-                                                                    std::int32_t max_segments);
+                                                                    std::int32_t max_segments, bool host_estimate=false);
 
 /**
  * Packed, non-causal multi-head attention. For each segment [begin,end), head h, and
@@ -54,5 +54,10 @@ void vision_attention(const Tensor& q, const Tensor& k, const Tensor& v, const T
 void vision_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                       std::int32_t segment_length, WorkspaceArena& workspace, Tensor& out,
                       cudaStream_t stream);
+
+// Compute only [first,first+rows) in a full-size output. Each query
+// still sees its complete temporal segment. Other output rows are untouched.
+void vision_attention_rows(const Tensor& q,const Tensor& k,const Tensor& v,int segment_length,
+                           int first,int rows,WorkspaceArena& workspace,Tensor& out,cudaStream_t stream);
 
 } // namespace ninfer::ops

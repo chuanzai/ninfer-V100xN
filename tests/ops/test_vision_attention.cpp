@@ -215,6 +215,19 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
     int failures =
         verify_reduction(qualified_label.c_str(), from_device_bf16(d_out.data(), value_count),
                          reference, kVisionAttentionBf16Criterion);
+#ifdef NINFER_VOLTA_BUILD
+    if(entry==PublicEntry::UniformSegments){
+        d_out.fill(0x7f);
+        for(int rank=0;rank<4;++rank){
+            const int begin=patches*rank/4,end=patches*(rank+1)/4;
+            ops::vision_attention_rows(q_tensor,k_tensor,v_tensor,cu_seqlens[1],begin,end-begin,
+                                       workspace,out_tensor,nullptr);
+        }
+        cuda_synchronize();
+        failures += verify_reduction((qualified_label+" query shards").c_str(),
+            from_device_bf16(d_out.data(),value_count),reference,kVisionAttentionBf16Criterion);
+    }
+#endif
     failures += d_out.verify_guards((qualified_label + " output guards").c_str());
     if (storage_profile == StorageProfile::Contiguous) {
         failures += verify_exact((qualified_label + " q unchanged").c_str(),
@@ -249,7 +262,10 @@ int main() {
     }
 
     int failures = 0;
-    if (ops::vision_attention_workspace_capacity_bytes(4, 194, 1, 1) != 0 ||
+    if (
+#ifndef NINFER_VOLTA_BUILD
+        ops::vision_attention_workspace_capacity_bytes(4, 194, 1, 1) != 0 ||
+#endif
         ops::vision_attention_workspace_capacity_bytes(4, 194, 1, 3) !=
             ops::vision_attention_workspace_capacity_bytes(194, 194, 3, 3)) {
         std::cerr << "vision_attention rectangular capacity missed its maximal legal pair\n";
@@ -270,6 +286,7 @@ int main() {
     failures +=
         run_case({0, 256}, 2026u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena);
 
+    failures += run_case({0, 260}, 104u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments);
     if (failures != 0) {
         std::cerr << "vision_attention failures=" << failures << '\n';
         return 1;

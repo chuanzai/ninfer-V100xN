@@ -3,16 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NInfer V100xN</title>
+  <title>fly</title>
+  <link rel="icon" type="image/svg+xml" href="/firefly.svg">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="mark" aria-hidden="true">N</span> NInfer <small>V100xN</small></div>
+    <div class="brand"><img class="mark" src="/firefly.svg" width="34" height="34" alt="">fly</div>
+    <nav id="models" aria-label="模型">
+      <button type="button" data-model="27b" class="selected" aria-current="true">27B</button>
+      <button type="button" data-model="35b">35B</button>
+    </nav>
     <div id="state" class="state">未启动</div>
     <div class="actions">
       <button id="start" class="primary">启动服务</button>
+      <button id="apply" disabled>应用改动</button>
       <button id="restart" disabled>重启</button>
       <button id="stop" disabled>停止</button>
     </div>
@@ -29,10 +35,38 @@
       <input id="import-file" type="file" accept=".json,application/json" hidden>
     </div>
     <div class="profile">
-      <label for="hardware-profiles">V100 硬件</label>
+      <label for="hardware-profiles" id="hardware-label">V100 硬件</label>
       <select id="hardware-profiles"></select>
       <button id="generate-profile">生成配置</button>
     </div>
+    <details id="model-download" class="card padded" hidden>
+      <summary>下载模型 · MTP 1208 <span id="install-badge"></span></summary>
+      <p><a href="https://huggingface.co/tuxjhtd/Qwen4-35B-A3B-NVFP4-NInfer/tree/main" target="_blank" rel="noopener">Hugging Face 模型仓库 ↗</a>
+        · 可直接下载完整模型或从增量包合成，完成后校验 SHA-256。已有同名文件会先校验复用。</p>
+      <div class="profile">
+        <label>模型 <select id="install-variant">
+          <option value="direct">BF16 FC32 · 完整版直下</option>
+          <option value="bf16">BF16 FC32 · 增量合成</option>
+          <option value="w8">W8 FC32 · 双卡</option>
+        </select></label>
+        <label>下载源 <select id="install-source">
+          <option value="hf">Hugging Face</option><option value="mirror">HF Mirror</option>
+        </select></label>
+      </div>
+      <p class="secondary" id="install-info"></p>
+      <div class="profile">
+        <label for="install-folder">服务端保存目录</label>
+        <input id="install-folder" spellcheck="false" placeholder="绝对路径">
+        <button class="primary" id="install-start">一键下载</button>
+        <button id="install-pause" hidden>暂停</button>
+      </div>
+      <progress id="install-progress" max="1" value="0" aria-label="当前步骤进度" hidden></progress>
+      <p id="install-status" role="status"></p>
+      <div class="profile" id="install-apply" hidden>
+        <label for="install-profile">使用配置</label><select id="install-profile"></select>
+        <button id="install-use">填入模型并生成配置</button>
+      </div>
+    </details>
     <p id="notice" role="status" hidden></p>
     <div class="layout">
       <section class="card configuration" aria-label="启动配置">
@@ -59,6 +93,14 @@
           <div class="row">
             <button id="offload" disabled>卸载到内存</button>
             <button id="reload" disabled>加载回显存</button>
+          </div>
+        </section>
+        <section class="card padded">
+          <h2>主机内存</h2>
+          <div class="secondary">
+            <div id="host-used">读取中…</div>
+            <progress id="host-bar" max="1" value="0" aria-label="推理主机已用内存"></progress>
+            <div id="host-plan"></div>
           </div>
         </section>
         <section class="card padded">

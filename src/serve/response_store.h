@@ -35,6 +35,7 @@ struct StoredResponse {
     std::vector<nlohmann::json> input_items;
     ResponseContext context;
     bool preserve_thinking = false;
+    bool compact_screen = false;
 };
 
 class ResponseStore {

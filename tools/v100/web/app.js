@@ -6,7 +6,22 @@ const profileMenu = byId('profiles');
 let token;
 let defaults;
 let profiles;
-let preferences;
+let workspace;
+let modelProfile;
+let allDefaults;
+let allProfiles;
+let hardwareProfiles;
+let df2Profiles;
+let managed35b = false;
+let liveFields = new Set();
+let qwen4Presets = {
+  'tp4-mtp4-c8': 'TP4 MTP4 · 8 路 × 4096',
+  'tp2-mtp4-bf16': '实验 TP2 MTP4 · BF16 目标头 · 1M KVMem · 280K 驻留',
+  'tp2-mtp3-1m': 'TP2 MTP3 · 1M KVMem · 280K 驻留',
+  'tp4-adaptive-frozen': 'TP4 自适应 MTP4 + DF2 · 256K',
+  'computer-use': 'computer use', 'native': '原生 MTP4', 'tp2-mtp4': '实验 TP2 W16 / MTP4', 'tp4-mtp4': '实验 TP4 / MTP4'};
+const qwen4ProfileIds = Object.keys(qwen4Presets);
+const drafts = new Map();
 let running = false;
 let busy = true;
 let pickerKind;
@@ -65,10 +80,54 @@ const groups = {
       ['volta_fast_decode', 'NVFP4 快速数值路径', 'check']
     ], '85K / TP2 / DFlash7 实测普通 122.65、仅长注意力 167.49、仅快速数值 128.11、组合 168.15 tok/s。两项都可能改变 logits、草稿接受率和输出，模型质量尚未评估。'],
     ['RAM-KV', [
-      ['ram_kv', '近似历史检索', 'check'], ['ram_window', '每路 GPU 窗口上限（0 自动）', [0, 262144]],
+      ['ram_kv', '近似历史检索', 'check'], ['ram_window', 'GPU 驻留预算（tokens，0 自动）', [0, 262144]],
       ['ram_ratio', '每个 GPU KV token 对应的上下文 token'],
       ['ram_budget', '全进程 KV 归档预算（字节）']
     ], '默认比例 1:1.7。170,000 个上下文 token 对应约 100,000 个 GPU KV token。检索会改变长 prefill 和 decode 的可见历史。']
+  ]
+};
+
+const qwen4Groups = {
+  ...groups,
+  engine: [
+    ['模型与设备', [
+      ['binary', 'ninfer-serve', 'path'], ['artifact', '模型文件', 'path'],
+      ['tp', '张量并行', ['2', '1', '4']], ['devices', 'CUDA 设备 ID'],
+      ['max_context', '每请求最大上下文', [128, 1048576]], ['prefill_chunk', 'Prefill chunk', [128, 8192]],
+      ['max_concurrency', '最大并发', [1, 8]],
+      ['cuda_graph', 'CUDA Graph', 'check']
+    ], 'TP4 纯文本可用 1–8 路，每路单独分配 KV。八路建议从每路 4096 token 开始。'],
+    ['推测解码', [
+      ['spec', '后端', ['mtp', 'none', 'dflash']], ['draft_tokens', '最大草稿数', [1, 7]],
+      ['draft_selection', 'DF2 / MTP4 选择', ['fixed', 'acceptance', 'throughput', 'phase', 'phase-probe']],
+      ['draft_selection_interval', '选择间隔（提交 token）', [1, 2147483647]],
+      ['lm_head_draft', '优化草稿头', 'check']
+    ], 'DF2-7 需要内嵌草稿权重、TP4、完整 GPU KV 和 Greedy。单路支持图片，八路纯文本推荐 FP8 投影。fixed 仅用 DF2，throughput 按实测吞吐切换 MTP4 与 DF2，acceptance 按接受率切换。FC32 自适应预设支持 phase（思考结束后切换 DF2）和 phase-probe（思考中也探测 DF2）。'],
+    ['前缀缓存', [['prefix_reuse', '复用前缀', 'check'], ['prefix_cache_tokens', '前缀树预算（tokens，0 关闭历史分支）', [0, 100000000]]]],
+    groups.engine[3]
+  ],
+  media: [
+    ['内置视觉', [
+      ['vision', '支持图片与视频', 'check'],
+      ['vision_device', '视觉塔设备（gpu-tp4 为实验选项）', ['cpu', 'gpu', 'gpu-tp4']],
+      ['vision_max_tokens', '每请求视觉 token 上限', [1, 32768]]
+    ]],
+    groups.media[1]
+  ],
+  experiments: [
+    ['数值路径', [
+      ['qwen4_profile', '35B 执行配置', qwen4ProfileIds],
+      ['volta_fast_decode', 'FP16 快速数值路径', 'check'],
+      ['qwen4_short_dense_attention', '固定 DF2-7 短稠密注意力', 'check'],
+      ['qwen4_df2_row_prefill', '实验：按行分配预填充', 'check'],
+      ['qwen4_df2_long_context', '实验：DF2 长上下文解码（单请求）', 'check']
+    ], 'TP4 MTP4 需要 W16 或 FC32 模型。固定 DF2 短稠密注意力适用于输入不超过 2051 token、位置小于 2560 的部分。W16 行预填充需要 chunk 大于 256。两项实验均可能改变输出。'],
+    ['KVMem', [
+      ['ram_kv', '启用 KV 换页和近似检索', 'check'],
+      ['ram_window', 'GPU 驻留预算（tokens，0 自动）', [0, 1048576]],
+      ['ram_ratio', '上下文与驻留量的比例（1 为尽量驻留）'],
+      ['ram_budget', '主机 KV 归档上限（字节）']
+    ], '主机归档覆盖整段上下文。归档上限不足时无法启动。超过 GPU 预算后使用近似检索，可能遗漏历史信息。前缀树单独占用内存。']
   ]
 };
 
@@ -82,7 +141,7 @@ function makeField([key, label, kind]) {
   const input = document.createElement(select ? 'select' : 'input');
   input.id = caption.htmlFor;
   if (select) {
-    for (const value of kind) input.add(new Option(value, value));
+    for (const value of kind) input.add(new Option(key === 'qwen4_profile' ? qwen4Presets[value] : value, value));
   } else if (Array.isArray(kind)) {
     input.type = 'number';
     input.min = kind[0];
@@ -116,39 +175,48 @@ function makeField([key, label, kind]) {
   return wrapper;
 }
 
-for (const [tab, sections] of Object.entries(groups)) {
-  for (const [name, definitions, hint] of sections) {
-    const group = document.createElement('section');
-    group.className = 'group';
-    const heading = document.createElement('h2');
-    heading.textContent = name;
-    const grid = document.createElement('div');
-    grid.className = 'fields';
-    grid.append(...definitions.map(makeField));
-    if (definitions.some(([key]) => key === 'max_context')) {
-      const details = document.createElement('details');
-      details.id = 'kv-options';
-      details.className = 'wide';
-      const summary = document.createElement('summary');
-      summary.textContent = '独立 KV 容量';
-      details.append(summary, makeField(['kv_capacity', 'KV 容量']));
-      fields.get('kv_capacity').placeholder = '留空跟随上下文，或填 auto';
-      details.addEventListener('toggle', () => {
-        if (!details.open && fields.get('kv_capacity').value) {
-          fields.get('kv_capacity').value = '';
-          scheduleRefresh();
-        }
-      });
-      grid.append(details);
+function renderFields(pageGroups) {
+  fields.clear();
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.replaceChildren();
+  for (const [tab, sections] of Object.entries(pageGroups)) {
+    for (const [name, definitions, hint] of sections) {
+      const group = document.createElement('section');
+      group.className = 'group';
+      const heading = document.createElement('h2');
+      heading.textContent = name;
+      const grid = document.createElement('div');
+      grid.className = 'fields';
+      grid.append(...definitions.map(makeField));
+      if (definitions.some(([key]) => key === 'max_context')) {
+        const details = document.createElement('details');
+        details.id = 'kv-options';
+        details.className = 'wide';
+        const summary = document.createElement('summary');
+        summary.textContent = '独立 KV 容量';
+        details.append(summary, makeField(['kv_capacity', 'KV 容量']));
+        fields.get('kv_capacity').placeholder = '留空跟随上下文，或填 auto';
+        details.addEventListener('toggle', () => {
+          if (!details.open && fields.get('kv_capacity').value) {
+            fields.get('kv_capacity').value = '';
+            scheduleRefresh();
+          }
+        });
+        grid.append(details);
+      }
+      group.append(heading, grid);
+      if (name === 'KVMem') {
+        const summary = document.createElement('p');
+        summary.id = 'kvmem-plan';
+        group.append(summary);
+      }
+      if (hint) {
+        const note = document.createElement('p');
+        note.className = 'hint';
+        note.textContent = hint;
+        group.append(note);
+      }
+      byId(tab).append(group);
     }
-    group.append(heading, grid);
-    if (hint) {
-      const note = document.createElement('p');
-      note.className = 'hint';
-      note.textContent = hint;
-      group.append(note);
-    }
-    byId(tab).append(group);
   }
 }
 
@@ -175,7 +243,7 @@ async function request(path, body) {
   const response = await fetch('/api/' + path, body === undefined ? {} : {
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'X-NInfer-Token': token},
-    body: JSON.stringify(body)
+    body: JSON.stringify({model_profile: modelProfile, ...body})
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error);
@@ -183,9 +251,9 @@ async function request(path, body) {
 }
 
 function readForm() {
-  const settings = {};
-  for (const key of Object.keys(defaults)) {
-    const input = fields.get(key);
+  const settings = {...defaults};
+  for (const [key, input] of fields) {
+    if (!Object.hasOwn(defaults, key)) continue;
     settings[key] = input.type === 'checkbox' ? input.checked :
       input.type === 'number' ? input.valueAsNumber : input.value;
   }
@@ -194,36 +262,105 @@ function readForm() {
 
 function applyProfile(values) {
   for (const [key, value] of Object.entries({...defaults, ...values})) {
-    if (!Object.hasOwn(defaults, key)) continue;
     const field = fields.get(key);
+    if (!Object.hasOwn(defaults, key) || !field) continue;
     if (field.type === 'checkbox') field.checked = value;
     else field.value = value;
   }
+  if (managed35b && modelProfile === '35b') fields.get('binary').value = defaults.binary;
   byId('kv-options').open = Boolean(fields.get('kv_capacity').value);
+  if (modelProfile === '35b') byId('hardware-profiles').value = fields.get('qwen4_profile').value;
   updateDependencies();
   scheduleRefresh();
 }
 
 function updateDependencies() {
   const input = key => fields.get(key);
+  const disable = (key, value) => {
+    if (input(key)) input(key).disabled = value;
+  };
   const spec = input('spec').value;
-  input('draft_tokens').disabled = spec === 'none';
-  input('adaptive_mtp').disabled = spec !== 'mtp';
-  input('lm_head_draft').disabled = spec === 'none';
-  input('pipeline_chunks').disabled = input('pp').value !== '2';
-  input('vision_device').disabled = !input('vision').checked;
-  input('vision_max_tokens').disabled = !input('vision').checked;
-  input('ram_window').disabled = !input('ram_kv').checked;
-  input('ram_ratio').disabled = !input('ram_kv').checked;
-  input('ram_budget').disabled = !input('ram_kv').checked;
-  input('kv_capacity').disabled = input('ram_kv').checked;
+  const vision = input('vision').checked;
+  const ram = Boolean(input('ram_kv')?.checked);
+  if (modelProfile === '35b') {
+    const frozen = ['tp4-mtp4-frozen', 'tp4-mtp4-c8', 'tp4-adaptive-frozen', 'computer-use'].includes(input('qwen4_profile').value);
+    const df2 = spec === 'dflash';
+    const dense = df2 && input('draft_selection').value === 'fixed' && input('volta_fast_decode').checked;
+    const rows = (frozen || (df2 && Object.hasOwn(df2Profiles, input('qwen4_profile').value))) && input('prefill_chunk').valueAsNumber > 256;
+    const multi = input('tp').value === '4' && !vision && !ram && !input('vision_api_base_url').value.trim();
+    if (!multi) input('max_concurrency').value = '1';
+    disable('max_concurrency', !multi);
+    const tp2Fc = ['tp2-mtp4-1m', 'tp2-mtp4-32g', 'tp2-mtp4-bf16', 'tp2-mtp3-1m'].includes(input('qwen4_profile').value);
+    for (const option of input('vision_device').options) {
+      option.disabled = option.value !== 'cpu' && (ram || tp2Fc);
+    }
+    if (ram || tp2Fc) input('vision_device').value = 'cpu';
+    if (frozen || tp2Fc) input('qwen4_short_dense_attention').checked = true;
+    else if (!dense) input('qwen4_short_dense_attention').checked = false;
+    if (!rows) input('qwen4_df2_row_prefill').checked = false;
+    disable('qwen4_short_dense_attention', frozen || !dense);
+    disable('qwen4_df2_row_prefill', !rows);
+    const longDf2 = dense && input('tp').value === '4' && input('max_concurrency').valueAsNumber === 1 && !ram && Object.hasOwn(df2Profiles, input('qwen4_profile').value);
+    if (!longDf2) input('qwen4_df2_long_context').checked = false;
+    disable('qwen4_df2_long_context', !longDf2);
+  }
+  disable('draft_tokens', spec === 'none');
+  disable('adaptive_mtp', spec !== 'mtp');
+  disable('draft_selection', spec !== 'dflash');
+  disable('draft_selection_interval', spec !== 'dflash' || input('draft_selection')?.value === 'fixed');
+  disable('lm_head_draft', spec === 'none');
+  disable('pipeline_chunks', input('pp')?.value !== '2');
+  disable('vision_device', !vision);
+  disable('vision_max_tokens', !vision);
+  for (const key of ['ram_window', 'ram_ratio', 'ram_budget']) disable(key, !ram);
+  disable('kv_capacity', ram);
 }
 
 const gib = bytes => (bytes / 2 ** 30).toFixed(2);
+let hostPlan;
+function displayHostMemory(mem) {
+  const bar = byId('host-bar');
+  bar.hidden = !mem;
+  const used = byId('host-used');
+  if (mem) {
+    bar.max = mem.total;
+    bar.value = mem.total - mem.available;
+    used.textContent = '已用 ' + gib(bar.value) + ' / ' + gib(mem.total) + ' GiB · 可用 ' + gib(mem.available) + ' GiB' +
+      (mem.rss == null ? '' : ' · 推理进程 RSS ' + gib(mem.rss) + ' GiB');
+  } else used.textContent = '主机内存读数不可用';
+  const plan = byId('host-plan');
+  plan.textContent = '';
+  if (!hostPlan || modelProfile !== '35b') return;
+  const {mapped, vision, archive, branches} = hostPlan;
+  const total = mapped + vision + archive;
+  plan.textContent = '双卡基础预计 ' + gib(total) + ' GiB · 映射权重 ' + gib(mapped) +
+    ' · CPU 视觉 ' + gib(vision) + ' · KV 归档 ' + gib(archive) + ' GiB。';
+  if (branches) plan.textContent += '历史分支预算用满时，KV 和索引另需约 ' + gib(branches) + ' GiB。';
+  plan.textContent += '检查点和运行缓冲另计。';
+  if (mem && !running && total > mem.available) plan.textContent += ' 当前可用内存不足以容纳基础配置。';
+  else if (mem && !running && total + branches > mem.available) plan.textContent += ' 历史分支用满可能超出可用内存，可调低前缀树预算。';
+}
+
 function displayMemory(data, devices) {
+  hostPlan = data.host_plan;
+  displayHostMemory(telemetry?.host_memory);
+  const summary = byId('kvmem-plan');
+  if (summary) {
+    const context = fields.get('max_context').valueAsNumber.toLocaleString();
+    summary.textContent = fields.get('ram_kv').checked ?
+      'GPU 驻留预算 ' + (data.ram_kv_cap ? data.ram_kv_cap.toLocaleString() + ' tokens' : '自动') +
+      ' · 主机完整归档 ' + context + ' tokens' + (hostPlan ? '（' + gib(hostPlan.archive) + ' GiB）' : '') :
+      '已关闭换页，活动 KV 全部驻留显存。';
+  }
+  const contextLabel = document.querySelector('label[for="field-max_context"]');
+  if (contextLabel) contextLabel.textContent = data.context_auto ?
+    (data.ram_kv_cap ? '上下文上限（实际 ' + data.ram_kv_cap.toLocaleString() + '，全显存）' :
+     '上下文上限（启动时缩至 GPU 窗口）') : '每请求最大上下文';
   const root = byId('memory');
   root.replaceChildren();
-  if (!data.estimated.length) root.textContent = '选择可用的模型文件后显示预估。';
+  if (!data.estimated.length) {
+    root.textContent = data.estimate_error || '选择可用的模型文件后显示预估。';
+  }
   for (const [rank, estimate] of data.estimated.entries()) {
     const gpuId = devices.split(',')[rank]?.trim();
     const gpu = data.gpus[gpuId];
@@ -234,12 +371,21 @@ function displayMemory(data, devices) {
     const line = document.createElement('div');
     line.textContent = '权重 ' + gib(estimate.weights) + ' · KV ' + gib(estimate.kv) + ' GiB';
     item.append(title, line);
+    if (modelProfile === '35b') {
+      const extra = document.createElement('div');
+      extra.textContent = '状态 ' + gib(estimate.state) + ' · 工作区 ' + gib(estimate.workspace_high) + ' GiB';
+      item.append(extra);
+    }
     if (gpu) {
       const used = document.createElement('div');
       used.textContent = '当前已用 ' + gib(gpu.used) + ' / ' + gib(gpu.total) + ' GiB';
       const bar = document.createElement('progress');
       bar.max = gpu.total;
-      bar.value = gpu.used;
+      const idle = !(running && telemetry?.model_profile === modelProfile);
+      bar.value = gpu.used + (idle ? estimate.high : 0);
+      if (idle && gpu.used + estimate.high > gpu.total) {
+        used.textContent += gpu.used + estimate.low > gpu.total ? ' · 预计不足' : ' · 余量偏小';
+      }
       bar.setAttribute('aria-label', 'GPU ' + gpuId + ' 当前显存占用');
       item.append(used, bar);
     }
@@ -252,15 +398,29 @@ function displayMemory(data, devices) {
       root.append(item);
     }
   }
+  if (modelProfile === '35b' && data.estimated.length) {
+    const note = document.createElement('small');
+    note.textContent = '预计占用含 CUDA 和 Graph 余量 0.25–0.75 GiB。' +
+      (data.context_auto ? (data.ram_kv_cap ? '' : '按小窗口预估，启动时上下文自动缩至两卡能完整驻留的最大窗口。') :
+       data.ram_auto && !data.ram_kv_cap ? '按最小窗口预估，加载后按显存较少的一卡确定最大窗口。' :
+       data.estimated[0].auto ? 'auto 按完整上下文预估，实际容量取决于启动时空闲显存。' : '');
+    root.append(note);
+  }
   if (data.gpu_error) {
     const unavailable = document.createElement('p');
     unavailable.textContent = '实际显存读数不可用';
     unavailable.title = data.gpu_error;
     root.append(unavailable);
   }
-  if (data.ram_kv_cap) {
+  if (data.ram_auto) {
+    const context = document.createElement('p');
+    context.textContent = '逻辑上下文 ' + fields.get('max_context').valueAsNumber.toLocaleString() +
+      ' tokens · GPU 驻留预算' + (data.ram_kv_cap ? ' ' + data.ram_kv_cap.toLocaleString() + ' tokens' : '加载时自动确定') +
+      '。未驻留的 KV 保留在主机内存，按需检索。';
+    root.append(context);
+  } else if (data.ram_kv_cap) {
     const cap = document.createElement('p');
-    cap.textContent = 'RAM-KV 每路 GPU 窗口上限 ' + data.ram_kv_cap.toLocaleString() + ' tokens';
+    cap.textContent = (data.context_auto ? '实际上下文 = GPU 窗口 ' : 'GPU 驻留预算 ') + data.ram_kv_cap.toLocaleString() + ' tokens';
     root.append(cap);
   }
 }
@@ -293,29 +453,98 @@ function scheduleRefresh() {
     if (version !== refreshVersion) return;
     if (command.status === 'fulfilled') {
       byId('command').value = command.value.command;
-      if (!running) {
-        try { localStorage.setItem(preferences, JSON.stringify(body.settings)); }
-        catch { /* A browser may disable local storage. */ }
-      }
+    } else {
+      byId('command').value = command.reason.message;
     }
     if (memory.status === 'fulfilled') displayMemory(memory.value, body.settings.devices);
-    else byId('memory').textContent = memory.reason.message;
+    else {
+      hostPlan = null;
+      displayHostMemory(telemetry?.host_memory);
+      byId('memory').textContent = memory.reason.message;
+    }
   }, 220);
 }
 
 form.addEventListener('submit', event => event.preventDefault());
 form.addEventListener('input', event => {
-  if (event.target === fields.get('spec') && event.target.value !== 'mtp') fields.get('lm_head_draft').checked = false;
-  if (event.target === fields.get('vision') && event.target.checked) {
+  if (event.target === fields.get('spec')) {
+    if (modelProfile === '35b') {
+      fields.get('qwen4_profile').value = byId('hardware-profiles').value = 'native';
+      fields.get('draft_selection').value = 'fixed';
+      fields.get('draft_tokens').value = event.target.value === 'dflash' ? 7 : 4;
+      fields.get('lm_head_draft').checked = event.target.value !== 'none';
+    } else if (event.target.value !== 'mtp') fields.get('lm_head_draft').checked = false;
+  }
+  if (modelProfile === '27b' && event.target === fields.get('vision') && event.target.checked) {
     fields.get('ram_kv').checked = false;
     fields.get('prefix_reuse').checked = false;
   }
-  updateDependencies();
+  if (!(running && telemetry?.model_profile === modelProfile)) updateDependencies();
+  saveDraft();
   scheduleRefresh();
 });
+form.addEventListener('change', event => {
+  if (event.target === fields.get('qwen4_profile')) {
+    applyPreset(event.target.value);
+  }
+});
+
+function draftKey(model) {
+  return 'ninfer-settings:' + workspace + (model === '35b' ? ':35b' : '');
+}
+
+function saveDraft() {
+  if (!modelProfile) return;
+  const draft = readForm();
+  drafts.set(modelProfile, draft);
+  if (!form.checkValidity()) return;
+  try { localStorage.setItem(draftKey(modelProfile), JSON.stringify(draft.settings)); }
+  catch { /* A browser may disable local storage. */ }
+}
+
+function retrieveDraft(model) {
+  if (drafts.has(model)) return drafts.get(model);
+  try { return {settings: JSON.parse(localStorage.getItem(draftKey(model))) || {}}; }
+  catch { return {settings: {}}; }
+}
+
+function selectModel(model, active) {
+  saveDraft();
+  modelProfile = model;
+  defaults = allDefaults[model];
+  const qwen4 = model === '35b';
+  for (const tab of byId('models').querySelectorAll('button')) {
+    const selected = tab.dataset.model === model;
+    tab.classList.toggle('selected', selected);
+    if (selected) tab.setAttribute('aria-current', 'true');
+    else tab.removeAttribute('aria-current');
+  }
+  byId('model-download').hidden = !qwen4;
+  const draft = retrieveDraft(model);
+  renderFields(qwen4 ? qwen4Groups : groups);
+  byId('hardware-label').textContent = qwen4 ? '35B 执行配置' : 'V100 硬件';
+  const presets = qwen4 ? qwen4Presets : hardwareProfiles;
+  byId('hardware-profiles').replaceChildren(...Object.entries(presets).map(([id, label]) => new Option(label, id)));
+  fields.get('api_key').value = draft.api_key || '';
+  fields.get('vision_api_key').value = draft.vision_api_key || '';
+  applyProfile(active || draft.settings);
+  updateProfiles(allProfiles[model]);
+  notice('');
+  byId('command').value = '';
+  byId('memory').textContent = '读取中…';
+  if (telemetry) renderStatus(telemetry);
+  history.replaceState(null, '', '#' + model);
+}
+
+for (const tab of byId('models').querySelectorAll('button')) {
+  tab.addEventListener('click', () => {
+    if (!busy && tab.dataset.model !== modelProfile) selectModel(tab.dataset.model);
+  });
+}
 
 function updateProfiles(entries, selected = '') {
   profiles = entries;
+  allProfiles[modelProfile] = entries;
   profileMenu.replaceChildren(new Option('选择已保存配置', ''));
   for (const name of Object.keys(entries).sort((a, b) => a.localeCompare(b))) {
     profileMenu.add(new Option(name, name));
@@ -325,16 +554,38 @@ function updateProfiles(entries, selected = '') {
 }
 
 function updateButtons() {
-  for (const id of ['restart', 'stop']) byId(id).disabled = busy || !running;
+  const owned = running && telemetry?.model_profile === modelProfile;
+  for (const id of ['restart', 'stop']) byId(id).disabled = busy || !owned;
   byId('start').disabled = busy || running;
-  byId('offload').disabled = busy || telemetry?.model !== 'gpu' || telemetry?.active !== 0 || telemetry?.model_busy;
-  byId('reload').disabled = busy || telemetry?.model !== 'ram' || telemetry?.model_busy;
-  for (const id of ['load-profile', 'delete-profile']) byId(id).disabled = busy || running || !profileMenu.value;
-  byId('import-profile').disabled = busy || running;
-  byId('hardware-profiles').disabled = busy || running;
-  byId('generate-profile').disabled = busy || running;
-  byId('save-profile').disabled = busy;
-  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = busy || running;
+  byId('install-use').disabled = busy || owned;
+  byId('offload').disabled = busy || !owned || telemetry?.model !== 'gpu' || telemetry?.active !== 0 || telemetry?.model_busy;
+  byId('reload').disabled = busy || !owned || telemetry?.model !== 'ram' || telemetry?.model_busy;
+  for (const id of ['load-profile', 'delete-profile']) byId(id).disabled = busy || owned || !profileMenu.value;
+  for (const id of ['import-profile', 'hardware-profiles', 'generate-profile']) byId(id).disabled = busy || owned;
+  for (const id of ['save-profile', 'export-profile', 'copy', 'health']) byId(id).disabled = busy;
+  for (const tab of byId('models').querySelectorAll('button')) tab.disabled = busy;
+  byId('apply').disabled = busy || !owned || !telemetry?.ready;
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = busy;
+  const df2 = modelProfile === '35b' && fields.get('spec').value === 'dflash';
+  const frozen = ['tp4-mtp4-frozen', 'tp4-mtp4-c8', 'tp4-adaptive-frozen', 'computer-use', 'tp2-mtp3-1m', 'tp2-mtp4-1m', 'tp2-mtp4-32g', 'tp2-mtp4-bf16'].includes(fields.get('qwen4_profile')?.value);
+  for (const [key, field] of fields) {
+    if (field.dataset.locked) {
+      field.disabled = false;
+      delete field.dataset.locked;
+    }
+    const fixed = !liveFields.has(key) || (key === 'greedy' && (df2 || frozen)) ||
+      (df2 && ['presence_penalty', 'frequency_penalty'].includes(key));
+    if (owned && fixed) {
+      field.disabled = true;
+      field.dataset.locked = '1';
+    }
+  }
+  for (const button of form.querySelectorAll('fieldset button')) button.disabled = owned;
+  if (!owned) updateDependencies();
+  if (managed35b && modelProfile === '35b') {
+    fields.get('binary').disabled = true;
+    fields.get('binary').closest('.field').querySelector('button').disabled = true;
+  }
 }
 profileMenu.addEventListener('change', updateButtons);
 
@@ -359,43 +610,63 @@ async function showStatus() {
     state.model !== telemetry?.model;
   telemetry = state;
   running = state.running;
-  byId('state').textContent = running ? (state.ready ? '运行中' : '启动中') : '未启动';
+  renderStatus(state);
+  if (changed) scheduleRefresh();
+  return state;
+}
+
+function renderStatus(state) {
+  displayHostMemory(state.host_memory);
+  if (modelProfile === '35b') renderDownload(state.download);
+  const selected = state.model_profile === modelProfile;
+  const owned = running && selected;
+  const other = running && !owned;
+  const label = owned ? (state.ready ? '运行中' : '启动中') :
+    other ? state.model_profile.toUpperCase() + ' 本地服务运行中' : '未启动';
+  byId('state').textContent = label;
   byId('state').dataset.running = running;
-  byId('load-label').textContent = running ? state.label : '未启动';
+  byId('load-label').textContent = owned ? state.label : label;
   const load = byId('load-progress');
-  if (running && state.progress === null) load.removeAttribute('value');
-  else load.value = running ? state.progress : 0;
-  byId('model-label').textContent = state.model_label || '—';
+  if (owned && state.progress === null) load.removeAttribute('value');
+  else load.value = owned ? state.progress : 0;
+  byId('model-label').textContent = (selected && state.model_label) || '—';
   const [done, total] = state.model_progress;
   const modelProgress = byId('model-progress');
-  modelProgress.hidden = !(state.model === 'loading' || state.model === 'offloading');
+  modelProgress.hidden = !owned || !(state.model === 'loading' || state.model === 'offloading');
   if (total) { modelProgress.max = total; modelProgress.value = done; }
   else modelProgress.removeAttribute('value');
   const log = byId('log');
-  if (log.textContent !== state.log) {
+  const logText = selected ? state.log : '';
+  if (log.textContent !== logText) {
     const atEnd = log.scrollHeight - log.clientHeight - log.scrollTop < 20;
-    log.textContent = state.log;
+    log.textContent = logText;
     if (atEnd) log.scrollTop = log.scrollHeight;
   }
-  const stats = state.cache;
+  const stats = selected ? state.cache : {};
   const rate = value => value.toFixed(1) + ' tok/s';
   const ratio = (hits, total) => total ? hits.toLocaleString() + ' / ' + total.toLocaleString() +
     ' · ' + (100 * hits / total).toFixed(1) + '%' : '—';
   const phase = (count, seconds) => seconds > 0 ? rate(count / seconds) : '—';
-  byId('prefill-rate').textContent = running && stats.live_interval_seconds ? rate(stats.live_prefill_rate) : '—';
-  byId('decode-rate').textContent = running && stats.live_interval_seconds ? rate(stats.live_decode_rate) : '—';
-  byId('draft-rate').textContent = running ? ratio(stats.live_accepted_tokens, stats.live_drafted_tokens) : '—';
+  byId('prefill-rate').textContent = owned && stats.live_interval_seconds ? rate(stats.live_prefill_rate) : '—';
+  byId('decode-rate').textContent = owned && stats.live_interval_seconds ? rate(stats.live_decode_rate) : '—';
+  byId('draft-rate').textContent = owned ? ratio(stats.live_accepted_tokens, stats.live_drafted_tokens) : '—';
   byId('latest-cache').textContent = ratio(stats.latest_cached_tokens, stats.latest_prompt_tokens);
   byId('total-cache').textContent = ratio(stats.cached_tokens, stats.prompt_tokens);
   byId('last-request').textContent = stats.requests ?
     phase(stats.latest_prefill_tokens, stats.latest_prefill_seconds) + ' / ' +
     phase(stats.latest_decode_tokens, stats.latest_decode_seconds) : '—';
-  if (state.error) notice(state.error, true);
-  if (changed) scheduleRefresh();
+  if (selected && state.error) notice(state.error, true);
   updateButtons();
-  return state;
 }
 
+button('apply', () => {
+  if (!form.reportValidity()) return;
+  act(async () => {
+    await request('apply', readForm());
+    saveDraft();
+    return '改动已应用，从下一次请求生效。';
+  });
+});
 for (const id of ['start', 'restart', 'stop']) button(id, () => {
   if (id === 'start' && !form.reportValidity()) return;
   act(async () => {
@@ -429,16 +700,19 @@ function download(name, content, type) {
 }
 
 button('save-log', () => download('ninfer-serve.log', byId('log').textContent, 'text/plain'));
-button('generate-profile', () => act(async () => {
-  const result = await request('generate', {
-    ...readForm(), profile: byId('hardware-profiles').value
+function applyPreset(profile) {
+  return act(async () => {
+    const result = await request('generate', {...readForm(), profile});
+    applyProfile(result.settings);
+    saveDraft();
+    profileMenu.value = '';
+    return result.note;
   });
-  applyProfile(result.settings);
-  profileMenu.value = '';
-  return result.note;
-}));
+}
+button('generate-profile', () => applyPreset(byId('hardware-profiles').value));
 button('load-profile', () => {
   applyProfile(profiles[profileMenu.value]);
+  saveDraft();
   notice('已加载 ' + profileMenu.value);
 });
 async function saveProfile(name, settings) {
@@ -459,9 +733,14 @@ button('delete-profile', () => act(async () => {
   return '已删除 ' + name;
 }));
 button('export-profile', () => {
-  const name = profileMenu.value || 'NInfer';
+  const name = profileMenu.value || 'fly';
+  const settings = readForm().settings;
+  if (modelProfile === '27b') {
+    delete settings.model_profile;
+    delete settings.qwen4_profile;
+  }
   download(name + '.json', JSON.stringify({
-    format: 'ninfer-launcher-config', version: 1, name, settings: readForm().settings
+    format: 'ninfer-launcher-config', version: 1, name, settings
   }, null, 2) + '\n', 'application/json');
 });
 button('import-profile', () => byId('import-file').click());
@@ -474,13 +753,17 @@ byId('import-file').addEventListener('change', event => {
     const data = JSON.parse(await file.text());
     if (data.format !== 'ninfer-launcher-config' || data.version !== 1 ||
         typeof data.name !== 'string' || !data.name.trim() || !data.settings) {
-      throw new Error('请选择 NInfer 配置 JSON 文件');
+      throw new Error('请选择 fly 配置 JSON 文件');
+    }
+    if ((data.settings.model_profile ?? '27b') !== modelProfile) {
+      throw new Error('配置属于另一模型页面');
     }
     const name = data.name.trim();
     if (Object.hasOwn(profiles, name) && !confirm('覆盖配置“' + name + '”？')) return;
     const result = await request('profile', {action: 'save', name, settings: data.settings});
     updateProfiles(result.profiles, name);
     applyProfile(result.profiles[name]);
+    saveDraft();
     return '已导入并加载 ' + name;
   });
 });
@@ -507,6 +790,7 @@ async function browse(path) {
         if (entry.directory) browse(full);
         else {
           fields.get(pickerKind).value = full;
+          saveDraft();
           byId('picker').close();
           scheduleRefresh();
         }
@@ -530,6 +814,75 @@ byId('folder-form').addEventListener('submit', event => {
   browse(byId('folder-path').value);
 });
 
+const install = id => byId('install-' + id);
+function installInfo() {
+  const variant = install('variant').value;
+  install('info').textContent = (variant === 'direct'
+    ? '双卡 / 四卡，BF16 目标词表头和 W8 草稿头。下载约 44.5 GiB，预留 45 GiB，无需合成。'
+    : variant === 'bf16'
+    ? 'BF16 目标词表头，W8 草稿头。全新安装约下载 45.4 GiB，保留原版和 W8 中间文件共需 133 GiB。已有 1208 W8 时只需下载约 1.25 GiB。'
+    : 'W8 目标词表头和草稿头。全新安装约下载 44.2 GiB，保留原版共需 88 GiB。') +
+    ' 两版沿用 FC32 校正和 NVFP4 专家，双卡 GPQA 子集均为 19/20，错题不同。均不含 DF2。';
+}
+install('variant').addEventListener('change', installInfo);
+installInfo();
+
+function renderDownload(job) {
+  if (!job) return;
+  if (!install('folder').value && document.activeElement !== install('folder')) {
+    install('folder').value = job.folder;
+  }
+  if (job.active || !install('folder').dataset.initialized) {
+    if (job.variant) install('variant').value = job.variant;
+    if (job.source) install('source').value = job.source;
+    if (job.active) install('folder').value = job.folder;
+    install('folder').dataset.initialized = '1';
+    installInfo();
+  }
+  for (const id of ['variant', 'source', 'folder', 'start']) install(id).disabled = job.active;
+  install('pause').hidden = !job.active;
+  install('start').textContent = ['已暂停', '失败'].includes(job.phase) ? '继续下载' : '一键下载';
+  const bar = install('progress');
+  bar.hidden = !job.active && job.phase !== '完成';
+  bar.value = job.total ? job.done / job.total : 0;
+  const gib = value => (value / 2 ** 30).toFixed(2);
+  const label = job.phase === 'idle' ? '' : job.phase + (job.active && job.total
+    ? ' ' + (100 * bar.value).toFixed(1) + '% · ' + gib(job.done) + ' / ' + gib(job.total) + ' GiB' : '');
+  install('badge').textContent = label;
+  install('status').textContent = job.message ? label + ' · ' + job.message : '';
+  install('status').dataset.error = job.phase === '失败';
+  install('apply').hidden = !job.path;
+  if (job.path && install('profile').dataset.variant !== job.variant) {
+    const choices = job.variant !== 'w8'
+      ? ['tp4-mtp4-frozen', 'tp2-mtp4-bf16', 'tp4-mtp4-c8']
+      : ['tp2-mtp4-1m', 'tp2-mtp4-32g', 'tp2-mtp3-1m'];
+    install('profile').replaceChildren(...choices.map(key => new Option(qwen4Presets[key], key)));
+    install('profile').dataset.variant = job.variant;
+    const current = byId('hardware-profiles').value;
+    if (choices.includes(current)) install('profile').value = current;
+    else if (current.startsWith('tp2')) install('profile').selectedIndex = job.variant !== 'w8' ? 1 : 0;
+  }
+}
+for (const action of ['start', 'pause']) button('install-' + action, () => act(async () => {
+  const state = await request('model-download', {
+    action, variant: install('variant').value, source: install('source').value, folder: install('folder').value,
+  });
+  renderDownload(state);
+  await showStatus();
+}));
+button('install-use', () => act(async () => {
+  const profile = install('profile').value;
+  const data = readForm();
+  data.settings.artifact = telemetry.download.path;
+  const result = await request('generate', {...data, profile});
+  if (result.settings.artifact !== data.settings.artifact) throw new Error('配置使用了其他模型路径，请检查环境变量。');
+  applyProfile(result.settings);
+  byId('hardware-profiles').value = profile;
+  profileMenu.value = '';
+  saveDraft();
+  return result.note;
+}));
+
 async function poll() {
   try { await showStatus(); }
   catch (error) { notice(error.message, true); }
@@ -538,18 +891,26 @@ async function poll() {
 
 try {
   const initial = await request('bootstrap');
+  managed35b = initial.managed_35b;
+  liveFields = new Set(initial.live_fields);
   token = initial.token;
-  defaults = initial.defaults;
-  for (const [id, label] of Object.entries(initial.hardware_profiles)) {
-    byId('hardware-profiles').add(new Option(label, id));
+  workspace = initial.workspace;
+  allDefaults = initial.defaults;
+  allProfiles = initial.profiles;
+  hardwareProfiles = initial.hardware_profiles;
+  qwen4Presets = {...initial.recommended, ...qwen4Presets};
+  qwen4ProfileIds.unshift(...Object.keys(initial.recommended));
+  df2Profiles = initial.df2_profiles;
+  for (const [id, [policy, lanes]] of Object.entries(df2Profiles)) {
+    const mode = policy === 'fixed' ? 'DF2-7' : 'MTP4 + DF2-7 自适应';
+    if (Object.hasOwn(qwen4Presets, id)) continue;
+    qwen4Presets[id] = 'TP4 / ' + mode + ' / ' + lanes + ' 路';
+    qwen4ProfileIds.push(id);
   }
-  preferences = 'ninfer-settings:' + initial.workspace;
-  let saved = {};
-  try { saved = JSON.parse(localStorage.getItem(preferences)) || {}; }
-  catch { /* Fall back to the launcher defaults. */ }
+  const requested = location.hash.slice(1);
+  const first = initial.active?.model_profile || (Object.hasOwn(allDefaults, requested) ? requested : '27b');
   busy = false;
-  applyProfile(initial.active || saved);
-  updateProfiles(initial.profiles);
+  selectModel(first, initial.active);
   poll();
 } catch (error) {
   notice(error.message, true);

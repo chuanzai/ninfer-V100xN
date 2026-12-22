@@ -199,6 +199,14 @@ public:
 
     void release() noexcept;
     // Ranking is storage-policy input supplied by the model family, not interpreted by core.
+    struct RamMapping {
+        std::vector<std::uint8_t> resident;
+        std::vector<std::int32_t> preferred;
+        std::uint32_t limit = 0;
+    };
+    [[nodiscard]] RamMapping ram_mapping() const;
+    // A historical restore reserves slots first, then imports the entire path.
+    void restore_ram_mapping(const RamMapping& mapping, bool replay, cudaStream_t stream);
     void prefer_pages(std::span<const std::int32_t> ranked_pages);
     // A PP prefill wave may contain multiple not-yet-written chunks in already mapped pages.
     void require_pages(std::uint32_t begin, std::uint32_t end);
@@ -220,7 +228,8 @@ private:
     std::int32_t bound_row_         = -1;
     struct RamState;
     std::unique_ptr<RamState> ram_;
-    void materialize_ram_pages(std::uint32_t pages, cudaStream_t stream);
+    void materialize_ram_pages(std::uint32_t pages, cudaStream_t stream,
+                               std::span<const std::uint8_t> restore = {});
     void publish_ram_mapping(cudaStream_t stream) const;
 };
 

@@ -10,6 +10,7 @@
 #include "serve/tool_call_parser.h"
 
 #include <chrono>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -37,6 +38,11 @@ struct GenerationMetrics {
     std::uint64_t speculative_accepted_tokens = 0;
     std::uint64_t speculative_fallback_steps  = 0;
     std::vector<std::uint64_t> speculative_accepted_per_position;
+    std::array<std::uint64_t, 2> speculative_proposer_rounds{};
+    std::array<std::uint64_t, 2> speculative_proposer_committed_tokens{};
+    std::array<double, 2> speculative_proposer_wall_seconds{};
+    std::uint64_t speculative_proposer_switches = 0;
+    std::uint64_t speculative_selection_probe_rounds = 0;
     std::uint32_t prefix_cache_hit_tokens     = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::FullReset;
     std::uint32_t admission_lane               = 0;
@@ -100,6 +106,8 @@ struct ModelResidency {
     std::size_t active_requests = 0;
 };
 
+EngineOptions make_engine_options(const ServeOptions& options);
+
 class GenerationService {
 public:
     explicit GenerationService(ServeOptions options, LoadProgress load_progress = {});
@@ -122,10 +130,18 @@ public:
     void offload_to_memory();
     void load_from_memory();
 
+    struct Live {
+        std::shared_ptr<RequestLifetime> lifetime;
+        LiveSession session;
+    };
+    Live open_live()const;
+    ninfer::PreparedPrompt stage_live(const Live&,const GenerationRequest&,const ServeOptions&,std::function<bool()>)const;
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& req,
-                                          std::function<bool()> is_cancelled = {}) const;
+                                          std::function<bool()> is_cancelled = {},
+                                          const ServeOptions* defaults = nullptr) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
-                                          std::function<bool()> is_cancelled = {}) const;
+                                          std::function<bool()> is_cancelled = {},
+                                          const ServeOptions* defaults = nullptr) const;
 
     // Consumes prepared.generation. A PreparedRequest is single-use.
     GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,

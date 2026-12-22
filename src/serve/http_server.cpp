@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdio>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -243,6 +244,7 @@ void HttpServer::register_routes() {
                     });
     }
 
+    register_live();
     server_.set_error_handler([this](const httplib::Request& request, httplib::Response& response) {
         return handle_unrendered_http_error(options_, request, response);
     });
@@ -331,6 +333,50 @@ void HttpServer::register_routes() {
         }
         res.set_content(body.dump(), "application/json");
     });
+    // Only the owning launcher receives this per-process capability. Ordinary
+    // inference clients cannot change the defaults for other requests.
+    if (const char* key = std::getenv("NINFER_LAUNCHER_TOKEN"); key && *key) {
+        server_.Post("/ninfer/model/defaults", [this, token = std::string(key)](
+                         const httplib::Request& req, httplib::Response& res) {
+            if (req.get_header_value("X-NInfer-Launcher") != token) {
+                res.status = 403;
+                return;
+            }
+            try {
+                auto args = nlohmann::json::parse(req.body).get<std::vector<std::string>>();
+                if (args.size() > 24) throw std::invalid_argument("Too many default options");
+                for (const auto& arg : args) {
+                    if (arg.find('\0') != std::string::npos) throw std::invalid_argument("Invalid option");
+                    if (!arg.starts_with("--")) continue;
+                    static constexpr std::string_view allowed[] = {
+                        "--default-max-tokens", "--thinking-budget", "--no-thinking", "--preserve-thinking",
+                        "--no-prefix-reuse", "--greedy", "--temperature", "--top-p", "--top-k",
+                        "--min-p", "--presence-penalty", "--frequency-penalty", "--seed"};
+                    if (std::find(std::begin(allowed), std::end(allowed), arg) == std::end(allowed))
+                        throw std::invalid_argument("Option requires restart");
+                }
+                args.insert(args.begin(), {"ninfer-serve", "model.ninfer"});
+                std::vector<char*> argv;
+                for (auto& arg : args) argv.push_back(arg.data());
+                const auto values = parse_serve_options(static_cast<int>(argv.size()), argv.data());
+                if (options_.max_output_tokens && values.default_max_tokens > options_.max_output_tokens)
+                    throw std::invalid_argument("Output default exceeds hard limit");
+                auto next = std::make_shared<ServeOptions>(options_);
+                next->default_max_tokens = values.default_max_tokens;
+                next->thinking_budget = values.thinking_budget;
+                next->enable_thinking = values.enable_thinking;
+                next->preserve_thinking = values.preserve_thinking;
+                next->greedy = values.greedy;
+                next->allow_prefix_reuse = values.allow_prefix_reuse;
+                next->sampling_overrides = values.sampling_overrides;
+                defaults_.store(std::move(next));
+                res.set_content("{}", "application/json");
+            } catch (const std::exception& e) {
+                res.status = 400;
+                res.set_content(nlohmann::json({{"error", e.what()}}).dump(), "application/json");
+            }
+        });
+    }
     const auto residency_response = [this](httplib::Response& res) {
         const auto state = service_->model_residency();
         res.set_content(nlohmann::json{
@@ -361,6 +407,12 @@ void HttpServer::register_routes() {
                      handle_chat_completions(req, res);
                  });
     server_.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_responses(req, res);
+    });
+    server_.Post("/v1/ninfer/visual-preread", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_responses(req, res);
+    });
+    server_.Post("/v1/ninfer/visual-choice", [this](const httplib::Request& req, httplib::Response& res) {
         handle_responses(req, res);
     });
     server_.Post("/v1/responses/input_tokens",
@@ -445,9 +497,9 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
 }
 
 void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
-    nlohmann::json body;
+    nlohmann::ordered_json body;
     try {
-        body = nlohmann::json::parse(req.body);
+        body = nlohmann::ordered_json::parse(req.body);
     } catch (const std::exception&) {
         ApiError error;
         error.status  = 400;
@@ -465,10 +517,11 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         return;
     }
 
+    const auto defaults = defaults_.load();
     GenerationRequest request;
     try {
         RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        limits.default_max_tokens = defaults->default_max_tokens;
         limits.max_output_tokens = options_.max_output_tokens;
         request                   = parse_chat_completion_request(body, limits);
         if (request.model != public_model_id_) {
@@ -503,7 +556,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     PreparedRequest prepared;
     try {
         prepared = service_->prepare(
-            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
+            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); }, defaults.get());
     } catch (const ApiException& e) {
         log_request_rejected(make_request_rejection_log_context(req_id, "openai_chat_completions",
                                                                 request, e.error()));
@@ -665,11 +718,12 @@ void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Respo
     }
     try {
         RequestLimits limits;
-        limits.default_max_tokens       = options_.default_max_tokens;
+        const auto defaults = defaults_.load();
+        limits.default_max_tokens       = defaults->default_max_tokens;
         limits.max_output_tokens = options_.max_output_tokens;
         const GenerationRequest request = parse_messages_request(body, limits);
         const int input_tokens          = service_->count_prompt_tokens(
-            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
+            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); }, defaults.get());
         res.set_content(make_count_tokens_response(input_tokens), "application/json");
     } catch (const ApiException& e) {
         write_messages_error(res, e.error());
@@ -694,10 +748,11 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         return;
     }
 
+    const auto defaults = defaults_.load();
     GenerationRequest request;
     try {
         RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        limits.default_max_tokens = defaults->default_max_tokens;
         limits.max_output_tokens = options_.max_output_tokens;
         // The Anthropic endpoint accepts any `model` string (Claude Code sends real
         // Claude model names) and echoes it back; it never 404s on model id.
@@ -718,7 +773,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     PreparedRequest prepared;
     try {
         prepared = service_->prepare(
-            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); });
+            request, [&req] { return req.is_connection_alive && !req.is_connection_alive(); }, defaults.get());
     } catch (const ApiException& e) {
         log_request_rejected(
             make_request_rejection_log_context(req_id, "anthropic_messages", request, e.error()));

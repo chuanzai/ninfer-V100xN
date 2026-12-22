@@ -14,8 +14,12 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | Canonical name | Category | Logical width | Logical meaning |
 |---|---|---:|---|
 | `BF16` | direct floating point | 16 | bfloat16 bit encoding |
+| `FP16` | direct floating point | 16 | IEEE-754 binary16 |
 | `FP32` | direct floating point | 32 | IEEE-754 binary32 |
 | `I32` | direct signed integer | 32 | 32-bit two's-complement integer |
+| `I64` | direct signed integer | 64 | 64-bit two's-complement integer |
+| `U8` | direct unsigned integer | 8 | unsigned byte |
+| `FP8_E4M3FN` | direct floating point | 8 | E4M3FN code, without an implicit scale |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -25,6 +29,7 @@ Grouped quantized-weight formats preserve signed codes plus one scale per logica
 | `Q5G64_F16S` | 5 | 64 | `[-16, 15]` | one binary16 scale/group | 5.25 |
 | `Q6G64_F16S` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `W8G32_F16S` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
+| `W8G128_F16S` | 8 | 128 | `[-127, 127]` | one binary16 scale/group | 8.125 |
 
 `GGML_K` is the closed mixed-row format for preserved GGUF Q4_K_M checkpoints. Each row selects
 GGML Q4_K or Q6_K, with 256 represented values per block. Q4_K uses exact stored FP16 `d` and
@@ -56,7 +61,7 @@ not a request to reciprocate it. This format is not interchangeable with row-sca
 No canonical requantizer is defined: conversion preserves source words and moves whole blocks.
 
 This is a closed registry, not a template from which arbitrary scalar types, bit widths, and group
-sizes may be constructed. In particular, `FP16`, bare `FP8_E4M3FN`, `I64`, `Q4G32_F16S`,
+sizes may be constructed. In particular, `FP16`, `Q4G32_F16S`,
 `Q6G128_F16S`, and `W8G64_F16S` do not become valid merely because their components look familiar.
 The use of a floating-point type for a scale or code plane does not register that type as a direct
 tensor format.
@@ -97,7 +102,7 @@ identify a tensor's model role, physical byte layout, or supported consumer.
 
 A **direct scalar format** assigns one fixed-width logical word to every logical tensor coordinate.
 It defines the value of that word without a group, scale, zero point, or reconstruction step. `BF16`,
-`FP32`, and `I32` are direct scalar formats.
+`FP16`, `FP32`, `I32`, `I64`, `U8` and `FP8_E4M3FN` are direct scalar formats.
 
 The adjective “direct” does not require a particular physical layout or prohibit a registered
 lossless storage transformation. It means only that layout decoding recovers the original logical
@@ -170,7 +175,7 @@ among other things:
 One format may have more than one deliberately supported layout, but every layout must decode to
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous-le-v1` for direct words, `row-split-k128-v1` for grouped signed-integer formats, and
-`blockscale-k16-m128x4-v1` for `NVFP4`, and `row-scale-v1` for
+`blockscale-k16-m128x4-v1` for `NVFP4`, and `row-scale-v1` or `volta-qpn-n32-k128-v1` for
 `FP8_E4M3FN_ROW_BF16S`. Their byte order, plane packing, padding, swizzle, divisor placement, and
 alignment rules belong to the layout registry, not to these eleven numeric formats.
 
@@ -225,6 +230,12 @@ Whether a particular model tensor permits non-finite values is a checkpoint-reci
 a different BF16 format. A compute operation is not required to preserve a NaN payload unless its
 compute profile says so.
 
+#### FP16
+
+`FP16` stores one IEEE-754 binary16 word with a sign bit, five exponent bits
+and ten fraction bits. All persistent bit patterns are preserved. The
+checkpoint recipe controls conversion and any tensor-specific finite limits.
+
 #### FP32
 
 `FP32` is IEEE-754 binary32: one sign bit at bit 31, an 8-bit exponent at bits 30 through 23 with
@@ -252,6 +263,15 @@ specific tensor role.
 
 The canonical identifier is `I32`; “INT32” is explanatory prose, not a second accepted name or a
 compatibility alias.
+
+#### I64, U8 and FP8_E4M3FN
+
+`I64` is a signed 64-bit two's-complement word; every bit pattern is valid.
+`U8` is an unsigned byte in `[0,255]`. `FP8_E4M3FN` uses the E4M3FN decode defined
+for FP8 codes below, including signed zeros and NaN words, without a scale.
+These direct formats preserve Qwen4's original hash tables, packed expert code
+planes and PLE FP8 table. Explicit FP32 multipliers are separate model tensors;
+no implicit BF16 scale or FP32 reciprocal is introduced.
 
 #### Common direct-format rules
 

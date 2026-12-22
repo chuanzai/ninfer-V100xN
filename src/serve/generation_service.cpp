@@ -257,52 +257,66 @@ private:
 
 } // namespace
 
-GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
-    : options_(std::move(options)), vision_endpoint_(external_vision_endpoint(options_)) {
+EngineOptions make_engine_options(const ServeOptions& options) {
     ninfer::EngineOptions engine_options;
-    engine_options.artifact_path            = options_.artifact_path;
-    engine_options.device                   = options_.device;
-    engine_options.tp                       = options_.tp;
-    engine_options.pp                       = options_.pp;
-    engine_options.pipeline_chunks          = options_.pipeline_chunks;
-    engine_options.devices                  = options_.devices;
-    engine_options.storage_device           = options_.storage_device;
-    engine_options.max_context              = options_.max_context;
-    engine_options.rope_mode                = options_.rope_mode;
-    engine_options.yarn_factor              = options_.yarn_factor;
-    engine_options.yarn_origin              = options_.yarn_origin;
-    engine_options.kv_capacity              = options_.kv_capacity;
-    engine_options.max_concurrency          = options_.max_concurrency;
-    engine_options.max_pending_requests     = options_.max_pending_requests;
-    engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
-    engine_options.prefill_chunk            = options_.prefill_chunk;
-    engine_options.prefill_decode_rounds    = options_.prefill_decode_rounds;
-    engine_options.kv_cache                 = options_.kv_cache;
-    engine_options.ram_kv                   = options_.ram_kv;
-    engine_options.prefix_cache_tokens      = options_.prefix_cache_tokens;
-    engine_options.volta_long_attention     = options_.volta_long_attention;
-    engine_options.volta_fast_decode     = options_.volta_fast_decode;
-    if (!options_.esp_vectors_path.empty()) {
+    engine_options.artifact_path            = options.artifact_path;
+    engine_options.device                   = options.device;
+    engine_options.tp                       = options.tp;
+    engine_options.pp                       = options.pp;
+    engine_options.pipeline_chunks          = options.pipeline_chunks;
+    engine_options.devices                  = options.devices;
+    engine_options.storage_device           = options.storage_device;
+    engine_options.max_context              = options.max_context;
+    engine_options.rope_mode                = options.rope_mode;
+    engine_options.yarn_factor              = options.yarn_factor;
+    engine_options.yarn_origin              = options.yarn_origin;
+    engine_options.kv_capacity              = options.kv_capacity;
+    engine_options.max_concurrency          = options.max_concurrency;
+    engine_options.max_pending_requests     = options.max_pending_requests;
+    engine_options.pending_timeout_ms       = options.pending_timeout_ms;
+    engine_options.prefill_chunk            = options.prefill_chunk;
+    engine_options.prefill_decode_rounds    = options.prefill_decode_rounds;
+    engine_options.kv_cache                 = options.kv_cache;
+    engine_options.ram_kv                   = options.ram_kv;
+    engine_options.prefix_cache_tokens      = options.prefix_cache_tokens;
+    engine_options.volta_long_attention     = options.volta_long_attention;
+    engine_options.volta_fast_decode     = options.volta_fast_decode;
+    engine_options.qwen4_short_dense_attention = options.qwen4_short_dense_attention;
+    engine_options.qwen4_mtp4_draft_dense_attention = options.qwen4_mtp4_draft_dense_attention;
+    engine_options.qwen4_mtp4_target_dense_attention = options.qwen4_mtp4_target_dense_attention;
+    engine_options.qwen4_mtp4_early_verify = options.qwen4_mtp4_early_verify;
+    engine_options.qwen4_hcx_w16 = options.qwen4_hcx_w16;
+    engine_options.qwen4_df2_row_prefill = options.qwen4_df2_row_prefill;
+    engine_options.qwen4_df2_long_context = options.qwen4_df2_long_context;
+    engine_options.qwen4_mtp4_long_context = options.qwen4_mtp4_long_context;
+    if (!options.esp_vectors_path.empty()) {
         auto projection = std::make_shared<EspProjection>();
-        projection->strength = options_.esp_strength.value_or(projection->strength);
+        projection->strength = options.esp_strength.value_or(projection->strength);
         projection->directions.resize(EspProjection::value_count);
-        std::ifstream vectors(options_.esp_vectors_path, std::ios::binary);
+        std::ifstream vectors(options.esp_vectors_path, std::ios::binary);
         const auto bytes = static_cast<std::streamsize>(projection->directions.size() * sizeof(float));
         if (!vectors.read(reinterpret_cast<char*>(projection->directions.data()), bytes) ||
             vectors.peek() != std::char_traits<char>::eof() || vectors.bad()) {
             throw std::invalid_argument("ESP vector file must contain exactly 839680 bytes: " +
-                                        options_.esp_vectors_path);
+                                        options.esp_vectors_path);
         }
         engine_options.esp_projection = std::move(projection);
     }
-    engine_options.enable_vision            = options_.enable_vision;
-    engine_options.vision_device = options_.vision_device;
-    engine_options.vision_max_tokens        = options_.vision_max_tokens;
-    engine_options.use_cuda_graph           = options_.use_cuda_graph;
-    engine_options.speculative              = options_.speculative;
-    engine_options.media_cache_bytes        = options_.media_cache_bytes;
-    engine_options.media_live_bytes         = options_.media_live_bytes;
-    engine_options.media_preprocess_threads = options_.media_preprocess_threads;
+    engine_options.enable_vision            = options.enable_vision;
+    engine_options.vision_device = options.vision_device;
+    engine_options.vision_max_tokens        = options.vision_max_tokens;
+    engine_options.qwen4_vision_max_item_tokens = options.qwen4_vision_max_item_tokens;
+    engine_options.use_cuda_graph           = options.use_cuda_graph;
+    engine_options.speculative              = options.speculative;
+    engine_options.media_cache_bytes        = options.media_cache_bytes;
+    engine_options.media_live_bytes         = options.media_live_bytes;
+    engine_options.media_preprocess_threads = options.media_preprocess_threads;
+    return engine_options;
+}
+
+GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
+    : options_(std::move(options)), vision_endpoint_(external_vision_endpoint(options_)) {
+    auto engine_options = make_engine_options(options_);
     engine_options.load_progress            = std::move(load_progress);
     engine_              = std::make_unique<ninfer::Engine>(std::move(engine_options));
     prompt_capabilities_ = engine_->prompt_capabilities();
@@ -487,10 +501,23 @@ std::shared_ptr<RequestLifetime> GenerationService::acquire_request_lifetime() c
     }
 }
 
+GenerationService::Live GenerationService::open_live()const{
+    auto lifetime=acquire_request_lifetime();
+    return {std::move(lifetime),engine_->open_live()};
+}
+ninfer::PreparedPrompt GenerationService::stage_live(const Live& live,const GenerationRequest& req,
+        const ServeOptions& settings,std::function<bool()> stopped)const{
+    auto semantics=resolve_prompt_semantics(req,settings,prompt_capabilities_);
+    auto deadline=Clock::now()+std::chrono::seconds(30);
+    auto input=prepare_input(req,semantics,settings,vision_endpoint_,deadline,stopped);
+    return live.session.stage(std::move(input),{.deadline=deadline,.cancellation=CancellationView(stopped)});
+}
 PreparedRequest GenerationService::prepare(const GenerationRequest& request,
-                                           std::function<bool()> is_cancelled) const {
+                                           std::function<bool()> is_cancelled,
+                                           const ServeOptions* defaults) const {
+    const auto& settings = defaults ? *defaults : options_;
     PreparedRequest prepared;
-    ninfer::RequestOptions request_options = to_request_options(request, options_);
+    ninfer::RequestOptions request_options = to_request_options(request, settings);
     prepared.include_usage                 = request.include_usage;
     prepared.tool_capable                  = request.uses_tools() || request.has_tool_history();
     prepared.tool_name_max_length          = request.tool_name_max_length;
@@ -498,7 +525,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
         prepared.tool_parameter_encodings.add(tool);
     }
     const ResolvedPromptSemantics semantics =
-        resolve_prompt_semantics(request, options_, prompt_capabilities_);
+        resolve_prompt_semantics(request, settings, prompt_capabilities_);
     prepared.enable_thinking                   = semantics.enable_thinking;
     prepared.preserve_thinking                 = semantics.preserve_thinking;
     prepared.preserve_thinking_semantic_change = request.preserve_thinking_semantic_change;
@@ -506,7 +533,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
 
     try {
         const auto acquisition_started = Clock::now();
-        auto input = prepare_input(request, semantics, options_, vision_endpoint_,
+        auto input = prepare_input(request, semantics, settings, vision_endpoint_,
                                    prepared.lifetime->deadline, is_cancelled);
         prepared.acquisition_seconds =
             std::chrono::duration<double>(Clock::now() - acquisition_started).count();
@@ -531,13 +558,15 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
 }
 
 int GenerationService::count_prompt_tokens(const GenerationRequest& request,
-                                           std::function<bool()> is_cancelled) const {
+                                           std::function<bool()> is_cancelled,
+                                           const ServeOptions* defaults) const {
+    const auto& settings = defaults ? *defaults : options_;
     const auto lifetime = acquire_request_lifetime();
     const auto deadline = lifetime->deadline;
     const ResolvedPromptSemantics semantics =
-        resolve_prompt_semantics(request, options_, prompt_capabilities_);
+        resolve_prompt_semantics(request, settings, prompt_capabilities_);
     try {
-        auto input = prepare_input(request, semantics, options_, vision_endpoint_, deadline, is_cancelled);
+        auto input = prepare_input(request, semantics, settings, vision_endpoint_, deadline, is_cancelled);
         check_preparation_control(deadline, is_cancelled);
         const PreparationControl control{
             .deadline     = deadline,
@@ -602,6 +631,11 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.metrics.speculative_fallback_steps  = result.speculative.fallback_steps;
     outcome.metrics.speculative_accepted_per_position =
         std::move(result.speculative.accepted_per_position);
+    outcome.metrics.speculative_proposer_rounds = result.speculative.proposer_rounds;
+    outcome.metrics.speculative_proposer_committed_tokens = result.speculative.proposer_committed_tokens;
+    outcome.metrics.speculative_proposer_wall_seconds = result.speculative.proposer_wall_seconds;
+    outcome.metrics.speculative_proposer_switches = result.speculative.proposer_switches;
+    outcome.metrics.speculative_selection_probe_rounds = result.speculative.selection_probe_rounds;
 
     if (prepared.tool_capable) {
         ParsedToolCallOutput parsed =

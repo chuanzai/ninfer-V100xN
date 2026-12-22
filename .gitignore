@@ -54,3 +54,6 @@ profiles/
 
 # Generated release packages and Docker exports
 dist/
+
+# 本地调试隧道脚本（不入库）
+tools/ninfer-local-tunnel.py

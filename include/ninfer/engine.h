@@ -74,6 +74,11 @@ private:
     friend class Engine;
 };
 
+struct LiveSession {
+    std::function<PreparedPrompt(PromptInput,const PreparationControl&)> stage;
+    std::function<LiveDecision(PreparedPrompt,std::uint32_t,const std::function<bool()>&)> advance;
+};
+
 class Engine {
 public:
     explicit Engine(EngineOptions options);
@@ -86,6 +91,7 @@ public:
     Engine(const Engine&)            = delete;
     Engine& operator=(const Engine&) = delete;
 
+    [[nodiscard]] LiveSession open_live();
     [[nodiscard]] PreparedPrompt prepare(PromptInput input,
                                          const PreparationControl& control = {}) const;
 

@@ -225,6 +225,8 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.reasoning_effort      = semantics.reasoning_effort;
     input.options.preserve_thinking     = semantics.preserve_thinking;
     input.options.add_vision_id         = false;
+    input.options.compact_screen = request.compact_screen;
+    input.options.visual_preread = request.visual_preread;
     input.options.tool_jsons            = effective_tool_jsons(request);
     return input;
 }

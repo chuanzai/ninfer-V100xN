@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Fly · Firefly">
+  <defs>
+    <linearGradient id="night" x2=".85" y2="1">
+      <stop stop-color="#153a88"/><stop offset="1" stop-color="#07163f"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop stop-color="#65fffa"/><stop offset=".48" stop-color="#0fbfff" stop-opacity=".52"/><stop offset="1" stop-color="#009aff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wing" x2="1" y2="1">
+      <stop stop-color="#e1f9ff"/><stop offset="1" stop-color="#409dff"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="31" fill="url(#night)"/>
+  <circle cx="40" cy="89" r="48" fill="url(#glow)"/>
+  <g transform="rotate(45 64 64)">
+    <path d="M59 33Q47 23 50 14M69 33Q81 23 78 14" fill="none" stroke="#a5eaff" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="64" cy="38" r="11" fill="#76ccff"/>
+    <path d="M57 53C37 38 10 33 8 51C6 70 39 70 57 53Z" fill="url(#wing)"/>
+    <path d="M57 53C37 38 10 33 8 51C6 70 39 70 57 53Z" fill="url(#wing)" transform="translate(128) scale(-1 1)"/>
+    <path d="M55 61Q14 72 25 86Q39 97 55 61M73 61Q114 72 103 86Q89 97 73 61" fill="#308aff"/>
+    <rect x="57" y="53" width="14" height="17" rx="7" fill="#4caeff"/>
+    <path d="M53 78Q64 73 75 78C82 96 73 110 64 115C55 110 46 96 53 78Z" fill="#88fff4"/>
+    <ellipse cx="64" cy="94" rx="7" ry="12" fill="#efffff"/>
+  </g>
+</svg>

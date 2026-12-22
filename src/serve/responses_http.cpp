@@ -204,14 +204,43 @@ Json paginated_input_items(const httplib::Request& request, const std::vector<Js
 } // namespace
 
 void HttpServer::handle_responses(const httplib::Request& req, httplib::Response& res) {
+    const bool preread=req.path=="/v1/ninfer/visual-preread";
+    const bool choice=req.path=="/v1/ninfer/visual-choice";
+    const auto defaults = defaults_.load();
     ResponsesRequest request;
     ResponseContext previous_context;
     try {
         RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        limits.default_max_tokens = defaults->default_max_tokens;
         limits.max_output_tokens = options_.max_output_tokens;
         request                   = parse_responses_request(parse_json_body(req), limits);
         validate_model(request.generation.model, public_model_id_);
+        request.generation.compact_screen = defaults->vision_device == VisionDevice::GpuTP4 &&
+            req.get_header_value("X-NInfer-Compact-Screen") == "1";
+        if(preread){
+            if(request.stream || request.previous_response_id || !request.store ||
+               request.generation.media_item_count()!=1 || defaults->vision_device!=VisionDevice::GpuTP4 ||
+               !defaults->allow_prefix_reuse || !defaults->enable_vision){
+                ApiError error;
+                error.status=400;
+                error.message="visual preread requires a new stored TP4 image with prefix reuse";
+                throw ApiException(std::move(error));
+            }
+            request.generation.compact_screen=false;
+            request.generation.visual_preread=true;
+            request.generation.max_tokens=1;
+            request.generation.max_tokens_set=true;
+        }
+        if(choice){
+            if(request.stream){
+                ApiError error;
+                error.status=400;
+                error.message="visual choice requires non-streaming input";
+                throw ApiException(std::move(error));
+            }
+            request.generation.max_tokens=1;
+            request.generation.max_tokens_set=true;
+        }
         if (request.previous_response_id) {
             const std::shared_ptr<const StoredResponse> previous =
                 response_store_.get(*request.previous_response_id);
@@ -219,6 +248,8 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 throw ApiException(response_not_found(*request.previous_response_id));
             }
             inherit_responses_preserve_thinking(request, previous->preserve_thinking);
+            // Rebuild the stored prompt with the same media grid and positions.
+            request.generation.compact_screen = previous->compact_screen;
             previous_context = previous->context;
         }
         compose_responses_generation_messages(request, flatten_response_context(previous_context));
@@ -233,7 +264,13 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     const std::uint64_t req_id = ++request_seq_;
     PreparedRequest prepared;
     try {
-        prepared = service_->prepare(request.generation, [&req] { return disconnected(req); });
+        if(choice && !request.previous_response_id){
+            auto standalone=*defaults;
+            standalone.allow_prefix_reuse=false;
+            prepared=service_->prepare(request.generation,[&req]{return disconnected(req);},&standalone);
+        }else{
+            prepared=service_->prepare(request.generation,[&req]{return disconnected(req);},defaults.get());
+        }
     } catch (const ApiException& exception) {
         const ApiError error = responses_error(exception.error());
         log_request_rejected(make_request_rejection_log_context(req_id, "openai_responses",
@@ -258,6 +295,14 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         try {
             const GenerationOutcome outcome =
                 service_->run(prepared, nullptr, [&req] { return disconnected(req); });
+            if(choice){
+                const bool valid=outcome.completion_tokens==1 && outcome.text.size()==1 &&
+                    outcome.text[0]>='A' && outcome.text[0]<='D' &&
+                    outcome.reasoning.empty() && outcome.tool_calls.empty();
+                log_request_done(log_context,outcome);
+                set_owned_content(res,Json{{"choice",valid?outcome.text:"X"}}.dump(),prepared.lifetime);
+                return;
+            }
             const ResponsesRuntimeValues runtime = runtime_values(prepared, &outcome);
             BuiltResponse response = make_response_object(id, created, request, runtime, outcome);
             if (request.store) {
@@ -267,9 +312,14 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 stored.input_items       = request.input_items;
                 stored.context           = terminal_context(previous_context, request, response);
                 stored.preserve_thinking = prepared.preserve_thinking;
+                stored.compact_screen = request.generation.compact_screen;
                 response_store_.put(std::move(stored));
             }
             log_request_done(log_context, outcome);
+            if(preread){
+                set_owned_content(res,Json{{"id",id},{"token",outcome.text},{"input_tokens",outcome.prompt_tokens}}.dump(),prepared.lifetime);
+                return;
+            }
             set_owned_content(res, response.body.dump(), prepared.lifetime);
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
@@ -324,6 +374,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     stored.context     = terminal_context(stream->previous_context, stream->request,
                                                           finished.response);
                     stored.preserve_thinking = stream->prepared.preserve_thinking;
+                    stored.compact_screen = stream->request.generation.compact_screen;
                     response_store_.put(std::move(stored));
                 }
                 write_stream_items(sink, *stream, std::move(finished.events_before_terminal));
@@ -356,15 +407,18 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
 }
 
 void HttpServer::handle_response_input_tokens(const httplib::Request& req, httplib::Response& res) {
+    const auto defaults = defaults_.load();
     try {
         RequestLimits limits;
-        limits.default_max_tokens = options_.default_max_tokens;
+        limits.default_max_tokens = defaults->default_max_tokens;
         limits.max_output_tokens = options_.max_output_tokens;
         ResponsesRequest request =
             parse_response_input_tokens_request(parse_json_body(req), limits);
         validate_model(request.generation.model, public_model_id_);
+        request.generation.compact_screen = defaults->vision_device == VisionDevice::GpuTP4 &&
+            req.get_header_value("X-NInfer-Compact-Screen") == "1";
         const int tokens =
-            service_->count_prompt_tokens(request.generation, [&req] { return disconnected(req); });
+            service_->count_prompt_tokens(request.generation, [&req] { return disconnected(req); }, defaults.get());
         res.set_content(make_response_input_tokens_body(tokens), "application/json");
     } catch (const ApiException& exception) {
         write_error(res, responses_error(exception.error()));

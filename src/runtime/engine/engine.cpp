@@ -92,15 +92,17 @@ std::string context_capacity_error(std::uint32_t prompt_tokens, std::uint32_t ma
 
 class PreparedPrompt::Impl {
 public:
+    using Value=std::variant<targets::qwen3_6::PreparedPrompt,targets::qwen4_35b_a3b::PreparedPrompt>;
+    template<class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         targets::qwen3_6::PreparedPrompt prepared)
+         Prepared prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    targets::qwen3_6::PreparedPrompt value;
+    Value value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -124,7 +126,12 @@ PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
 
 std::vector<TokenId> PreparedPrompt::debug_token_ids() const {
     if (impl_ == nullptr) { throw std::logic_error("PreparedPrompt is empty"); }
-    return targets::qwen3_6::PreparedPromptAccess::view(impl_->value).token_ids;
+    return std::visit([](const auto& prompt)->std::vector<TokenId>{
+        using Prepared=std::remove_cvref_t<decltype(prompt)>;
+        if constexpr(std::is_same_v<Prepared,targets::qwen3_6::PreparedPrompt>)
+            return targets::qwen3_6::PreparedPromptAccess::view(prompt).token_ids;
+        else return prompt.ids;
+    },impl_->value);
 }
 
 class GenerationHandle::Impl {
@@ -201,8 +208,9 @@ class Engine::Impl {
 public:
     using Executor27 = runtime::ConcurrentExecutor<targets::Qwen3_6_27BInstance>;
     using Executor35 = runtime::ConcurrentExecutor<targets::Qwen3_6_35BA3BInstance>;
+    using Executor4 = runtime::ConcurrentExecutor<targets::qwen4_35b_a3b::Instance>;
     using Executor =
-        std::variant<std::monostate, std::unique_ptr<Executor27>, std::unique_ptr<Executor35>>;
+        std::variant<std::monostate, std::unique_ptr<Executor27>, std::unique_ptr<Executor35>,std::unique_ptr<Executor4>>;
 
     explicit Impl(EngineOptions engine_options,
                   std::shared_ptr<const std::vector<std::byte>> image = {})
@@ -217,10 +225,13 @@ public:
             [&](auto& target_ptr) -> Executor {
                 using Instance =
                     typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+                media_context_limit=Instance::Package::media_context_limit(options);
                 if constexpr (std::is_same_v<Instance, targets::Qwen3_6_27BInstance>) {
                     return std::make_unique<Executor27>(*target_ptr, options, device);
-                } else {
+                } else if constexpr(std::is_same_v<Instance,targets::Qwen3_6_35BA3BInstance>) {
                     return std::make_unique<Executor35>(*target_ptr, options, device);
+                } else {
+                    return std::make_unique<Executor4>(*target_ptr,options,device);
                 }
             },
             active);
@@ -245,6 +256,7 @@ public:
     targets::ActiveTarget active;
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
+    std::uint32_t media_context_limit=0;
     Executor executor;
 };
 
@@ -341,6 +353,33 @@ ModelSamplingDefaults Engine::sampling_defaults() const {
     return impl_->sampling_defaults;
 }
 
+LiveSession Engine::open_live(){
+    return std::visit([owner=impl_](auto& executor)->LiveSession{
+        using T=std::remove_cvref_t<decltype(executor)>;
+        if constexpr(!std::is_same_v<T,std::monostate>){
+            using Exec=std::remove_reference_t<decltype(*executor)>;
+            using Prompt=typename Exec::PreparedPrompt;
+            if constexpr(requires { &Exec::Program::advance_live; }){
+                auto lease=executor->reserve_live();
+                auto* exec=executor.get();
+                return {
+                    [owner,lease,exec](PromptInput input,const PreparationControl& control){
+                        auto p=exec->stage_live(std::move(input),control);
+                        auto summary=p.summary();
+                        auto stats=p.preparation_stats();
+                        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                            summary,stats,SamplingMode::NonThinking,std::move(p)));
+                    },
+                    [owner,lease,exec](PreparedPrompt p,std::uint32_t limit,const std::function<bool()>& newer){
+                        return exec->advance_live(std::move(std::get<Prompt>(p.impl_->value)),limit,newer);
+                    }
+                };
+            }
+        }
+        throw std::invalid_argument("live vision requires Qwen4");
+    },impl_->executor);
+}
+
 GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                                 const PreparationControl& control) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
@@ -356,14 +395,12 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             RequestErrorKind::ContextLengthExceeded,
             context_capacity_error(prompt_summary.prompt_tokens, impl_->options.max_context));
     }
-    if (prompt_summary.has_media && impl_->options.ram_kv.gpu_tokens != 0) {
-        const auto limit = RamKvOptions::dense_vision_limit(impl_->options.prefill_chunk,
-                                                             impl_->options.speculative.draft_tokens);
-        if (prompt_summary.prompt_tokens > limit) {
-            throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                               "multimodal prompt exceeds the RAM-KV dense window of " +
-                                   std::to_string(limit) + " tokens");
-        }
+    // The selected package owns its media residency policy. Check it before
+    // CPU encoding, asynchronous admission and the zero-output early return.
+    if (prompt_summary.has_media && prompt_summary.prompt_tokens>impl_->media_context_limit) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           "multimodal prompt exceeds the RAM-KV dense window of " +
+                               std::to_string(impl_->media_context_limit) + " tokens");
     }
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {
@@ -391,7 +428,10 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             if constexpr (std::is_same_v<Executor, std::monostate>) {
                 throw std::logic_error("concurrent Engine executor is unavailable");
             } else {
-                auto submission = executor->submit(std::move(prompt.impl_->value), prompt_summary,
+                using Prepared=typename std::remove_reference_t<decltype(*executor)>::PreparedPrompt;
+                auto* prepared=std::get_if<Prepared>(&prompt.impl_->value);
+                if(!prepared)throw std::invalid_argument("prepared prompt belongs to a different model family");
+                auto submission = executor->submit(std::move(*prepared), prompt_summary,
                                                    prepare_seconds, std::move(resolved_options),
                                                    control);
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(

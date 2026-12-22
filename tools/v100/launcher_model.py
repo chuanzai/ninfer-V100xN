@@ -9,6 +9,41 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
+if __package__:
+    from .launcher_sampling import SAMPLING_LIMITS
+else:
+    from launcher_sampling import SAMPLING_LIMITS
+
+
+LIVE_FIELDS = ('default_max_tokens', 'thinking_budget', 'no_thinking', 'preserve_thinking',
+               'greedy', 'prefix_reuse', *SAMPLING_LIMITS)
+
+
+def live_arguments(settings):
+    args = ['--default-max-tokens', str(settings['default_max_tokens'])]
+    if settings['thinking_budget']:
+        args.extend(['--thinking-budget', str(settings['thinking_budget'])])
+    for key in ('no_thinking', 'preserve_thinking', 'greedy'):
+        if settings[key]:
+            args.append('--' + key.replace('_', '-'))
+    if not settings['prefix_reuse']:
+        args.append('--no-prefix-reuse')
+    for key in SAMPLING_LIMITS:
+        if settings[key].strip():
+            args.extend(['--' + key.replace('_', '-'), settings[key].strip()])
+    return args
+
+
+def update_defaults(origin, api_key, token, settings):
+    headers = {'X-NInfer-Launcher': token, 'Content-Type': 'application/json'}
+    if api_key:
+        headers['Authorization'] = 'Bearer ' + api_key
+    req = Request(origin.rstrip('/') + '/ninfer/model/defaults',
+                  data=json.dumps(live_arguments(settings)).encode(), headers=headers)
+    with build_opener(ProxyHandler({})).open(req, timeout=5) as response:
+        json.load(response)
+
+
 class ModelControl:
     def __init__(self, base_url: str, api_key: str = '') -> None:
         self.url = base_url.rstrip('/') + '/ninfer/model'

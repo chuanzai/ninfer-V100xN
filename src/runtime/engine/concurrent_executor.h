@@ -8,7 +8,6 @@
 #include "runtime/engine/admission_policy.h"
 #include "runtime/engine/request_memory.h"
 #include "runtime/generation/generation_budget.h"
-#include "targets/qwen3_6/export/ninfer/targets/qwen3_6/frontend.h"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +41,9 @@ public:
     using Program  = typename Package::Program;
     using BasePlan = typename Package::RequestBasePlan;
     using Plan     = typename Package::RequestPlan;
+    using PreparedPrompt = typename Package::PreparedPrompt;
+    using OutputSession = typename Package::OutputSession;
+    using PublishedOutput = typename Package::PublishedOutput;
     using Clock    = std::chrono::steady_clock;
 
     ConcurrentExecutor(Instance& instance, const EngineOptions& options, const DeviceContext& device)
@@ -129,7 +131,7 @@ public:
         friend class ConcurrentExecutor;
     };
 
-    Submission submit(targets::qwen3_6::PreparedPrompt prompt, PromptSummary prompt_summary,
+    Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary,
                       double prepare_seconds, ResolvedRequestOptions options,
                       const PreparationControl& preparation = {}) {
         const Clock::time_point submitted = Clock::now();
@@ -150,7 +152,7 @@ public:
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
-            if (outstanding_ >= max_outstanding_) {
+            if (live_reserved_ || outstanding_ >= max_outstanding_) {
                 throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
             }
             ++outstanding_;
@@ -206,6 +208,28 @@ public:
         return run_control([this, path, stamp] {
             return instance_.program->load_prefix_archive(path, stamp);
         });
+    }
+
+    auto reserve_live(){
+        std::lock_guard lock(queue_mutex_);
+        if(stopping_ || failed_ || outstanding_ || live_reserved_ || max_concurrency_!=1)
+            throw std::runtime_error("live vision requires an idle single lane");
+        live_reserved_=true;
+        return std::shared_ptr<void>(this,[this](void*){
+            std::scoped_lock guard(execution_mutex_,queue_mutex_);
+            instance_.program->abort_lane(0);
+            live_reserved_=false;
+        });
+    }
+    PreparedPrompt stage_live(PromptInput input,const PreparationControl& control){
+        auto prompt=instance_.loaded->frontend.prepare(std::move(input),control);
+        instance_.program->prepare_media(prompt,control);
+        return prompt;
+    }
+    LiveDecision advance_live(PreparedPrompt prompt,std::uint32_t limit,const std::function<bool()>& newer){
+        std::lock_guard guard(execution_mutex_);
+        CUDA_CHECK(cudaSetDevice(device_));
+        return instance_.program->advance_live(std::move(prompt),instance_.loaded->frontend,limit,newer);
     }
 
     [[nodiscard]] MemorySummary memory_summary() const {
@@ -341,8 +365,8 @@ private:
     }
 
     struct Request {
-        Request(std::uint64_t request_identity, targets::qwen3_6::PreparedPrompt input,
-                targets::qwen3_6::OutputSession output_session, PromptSummary summary,
+        Request(std::uint64_t request_identity, PreparedPrompt input,
+                OutputSession output_session, PromptSummary summary,
                 double frontend_seconds, ResolvedRequestOptions request_options,
                 Clock::time_point limit, Clock::time_point submit_time)
             : id(request_identity), prompt(std::move(input)), output(std::move(output_session)),
@@ -350,8 +374,8 @@ private:
               options(std::move(request_options)), deadline(limit), submitted(submit_time) {}
 
         const std::uint64_t id;
-        targets::qwen3_6::PreparedPrompt prompt;
-        targets::qwen3_6::OutputSession output;
+        PreparedPrompt prompt;
+        OutputSession output;
         PromptSummary prompt_summary;
         double prepare_seconds = 0.0;
         double host_vision_seconds = 0.0;
@@ -423,7 +447,7 @@ private:
     };
 
     void append_output(const std::shared_ptr<Request>& request,
-                       targets::qwen3_6::PublishedOutput output) {
+                       PublishedOutput output) {
         if (output.empty()) { return; }
         {
             std::lock_guard lock(request->mutex);
@@ -1452,6 +1476,7 @@ private:
     static constexpr std::chrono::seconds kControlJobTimeout{120};
     std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<Request>> pending_;
+    bool live_reserved_=false;
     std::size_t outstanding_       = 0;
     std::uint64_t next_request_id_ = 1;
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};

@@ -42,7 +42,7 @@ inline constexpr std::int32_t kVisionFlashQBlockPatches = 8192;
 // item when it is smaller.
 std::int32_t vision_attention_volta_flash_staged_rows(std::int32_t patches);
 
-std::size_t vision_attention_volta_flash_meta_elements(std::int32_t patches);
+std::size_t vision_attention_volta_flash_meta_elements(std::int32_t patches, bool host_estimate=false);
 
 // segment_bounds is a HOST array of segments+1 ascending offsets, starting at 0
 // and ending at q.ne[2] -- the same content cu_seqlens carries on the device. The
@@ -51,7 +51,7 @@ void vision_attention_volta_flash_launch(const Tensor& q, const Tensor& k, const
                                          const std::int32_t* segment_bounds, std::int32_t segments,
                                          Tensor& q_f32, Tensor& k_f16, Tensor& v_f16,
                                          Tensor& out_f32, Tensor& dst_meta, Tensor& out,
-                                         cudaStream_t stream);
+                                         cudaStream_t stream,int first=0,int rows=-1);
 #endif // NINFER_VOLTA_BUILD
 
 } // namespace ninfer::ops::detail

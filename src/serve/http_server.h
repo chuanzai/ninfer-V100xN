@@ -40,6 +40,10 @@ public:
 
 private:
     void register_routes();
+    struct Live;
+    std::mutex live_lock_;
+    std::weak_ptr<Live> live_;
+    void register_live();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_messages(const httplib::Request& req, httplib::Response& res);
     void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
@@ -68,6 +72,7 @@ private:
 
     GenerationService* service_ = nullptr;
     ServeOptions options_;
+    std::atomic<std::shared_ptr<const ServeOptions>> defaults_{std::make_shared<const ServeOptions>(options_)};
     std::string public_model_id_;
     ResponseStore response_store_;
     JsonlRequestLog request_jsonl_;

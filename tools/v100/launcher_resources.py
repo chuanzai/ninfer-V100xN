@@ -35,7 +35,7 @@ def ram_kv_cap(context: int, prefill_wave: int, cap: int, ratio: str) -> int:
 
 
 @lru_cache(maxsize=8)
-def _directory(path: str, size: int, modified: int) -> tuple[tuple[dict, ...], bool]:
+def _artifact_directory(path: str, size: int, modified: int) -> tuple[dict, bytes]:
     with Path(path).open('rb') as stream:
         prefix = stream.read(16)
         if len(prefix) != 16:
@@ -48,6 +48,25 @@ def _directory(path: str, size: int, modified: int) -> tuple[tuple[dict, ...], b
             raise ValueError('模型目录长度无效')
         v3_id = stream.read(16) if magic[-1] == 3 else b''
         directory = json.loads(stream.read(length))
+    return directory, v3_id
+
+
+def artifact_identity(artifact: Path) -> dict:
+    stat = artifact.stat()
+    directory, _ = _artifact_directory(str(artifact), stat.st_size, stat.st_mtime_ns)
+    return directory.get('identity', {})
+
+
+def artifact_objects(artifact: Path) -> tuple[dict, ...]:
+    """Return directory descriptors without reading or mapping model payloads."""
+    stat = artifact.stat()
+    directory, _ = _artifact_directory(str(artifact), stat.st_size, stat.st_mtime_ns)
+    return tuple(directory.get('objects', ()))
+
+
+@lru_cache(maxsize=8)
+def _directory(path: str, size: int, modified: int) -> tuple[tuple[dict, ...], bool]:
+    directory, v3_id = _artifact_directory(path, size, modified)
     model = directory.get('identity', {}).get('model_id', directory.get('metadata', {}).get('name'))
     if model not in ('qwen3.6-27b', 'qwen3.8-27b'):
         raise ValueError('当前显存预估适用于已注册的 27B 模型')
@@ -228,8 +247,48 @@ def query_gpu_memory() -> dict[int, GpuMemory]:
     return dict(enumerate(devices))
 
 
+def host_memory(pid=None):
+    """Linux host availability excludes reclaimable file cache from used RAM."""
+    def kib(path, names):
+        try:
+            return {key: int(value.split()[0]) * 1024 for line in Path(path).read_text().splitlines()
+                    for key, _, value in [line.partition(':')] if key in names}
+        except (OSError, ValueError, IndexError):
+            return {}
+
+    mem = kib('/proc/meminfo', {'MemTotal', 'MemAvailable'})
+    if not mem.get('MemTotal') or 'MemAvailable' not in mem:
+        return None
+    rss = kib(f'/proc/{pid}/status', {'VmRSS'}).get('VmRSS') if pid else None
+    return dict(total=mem['MemTotal'], available=mem['MemAvailable'], rss=rss)
+
+
+def qwen4_tp2_host_plan(path, settings):
+    """Persistent TP2 payloads only. Branch snapshots and scratch are additional."""
+    objects = artifact_objects(path)
+    mapped = sum(obj['bytes'] for obj in objects
+                 if '/ngram_embedding/shard_' in obj['name'] or
+                 obj['name'] == 'native/model/language_model/embed_tokens/weight')
+    if not mapped:
+        return None
+    vision = 0
+    if settings['vision'] and settings['vision_device'] == 'cpu':
+        # The CPU tower expands BF16 parameters to FP32 once.
+        vision = sum(obj['bytes'] * 2 for obj in objects if obj['name'].startswith('native/model/visual/'))
+    # TP2 kv_spec: two ranks, ten layers plus MTP, K/V each INT8[256] + FP16[4].
+    pages = (settings['max_context'] + 63) // 64
+    layers = 2 * (10 + int(settings['spec'] == 'mtp'))
+    kv_per_token = layers * 2 * (256 + 4 * 2)
+    archive = pages * 64 * kv_per_token if settings['ram_kv'] else 0
+    # Historical edges store the packed KV and one BF16[128] key per four tokens.
+    history = settings['prefix_cache_tokens'] // 64 * 64 if settings['prefix_reuse'] else 0
+    branches = history * (kv_per_token + layers * 128 * 2 // 4)
+    return dict(mapped=mapped, vision=vision, archive=archive, branches=branches)
+
+
 class LoadStage:
     def __init__(self):
+        self.resolved_kv = 0
         self.label = '未启动'
         self.percent: float | None = 0
         self.pending = ''
@@ -240,6 +299,10 @@ class LoadStage:
         changed = False
         while '\n' in self.pending:
             line, self.pending = self.pending.split('\n', 1)
+            capacity = re.search(r'KV capacity (?:automatic|auto|explicit) resolved=(\d+) tokens', line)
+            if capacity:
+                self.resolved_kv = int(capacity[1])
+                changed = True
             match = re.search(r'\bload\s+weights\s+(\d+(?:\.\d+)?)%', line)
             if match and not self.ready:
                 self.label = '上传权重'

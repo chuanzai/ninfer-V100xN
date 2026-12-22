@@ -1,6 +1,60 @@
-# ninfer-v100xN
+<p align="center"><img src="tools/v100/web/firefly.svg" width="96" height="96" alt="Firefly · 萤火虫"></p>
+<h1 align="center">fly</h1>
+<p align="center"><strong>A very fast LLM inference engine for multiple V100 GPUs. Very, very fast.</strong></p>
 
 [English](README.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [详细测评](docs/performance.md) · [HTTP API](docs/serving.md)
+
+## 最新版本 · [v0.4.2](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.2) · fly、Qwen4 MTP 1208 与双卡支持
+
+[35B 推荐配置](docs/qwen4-release.md)支持双卡和四卡。**双卡 16 GB** 默认使用 **1M 上下文、280K GPU 驻留预算和 1M 主机 KV 归档**。换页后按需检索，可能遗漏历史信息。四卡与双卡 32 GB 使用全显存 KV。WebUI 分别显示主机内存、显存驻留预算和前缀树开销。
+
+## 赞助与致谢
+
+感谢 **meglinge**（qh984963655@outlook.com）借出一号四卡机一周以上，感谢 **胡桃的C137伺服器工坊** 借出二号四卡机。
+有了两位的支持，我们才能在四张 V100 上反复优化和验证。
+
+想支持后续开发，欢迎[在爱发电请我喝杯咖啡](https://afdian.com/a/tuxjhtd)。
+
+### 当前源码 · Qwen4 MTP 1208
+
+[下载 BF16 FC32 完整版](https://huggingface.co/tuxjhtd/Qwen4-35B-A3B-NVFP4-NInfer/resolve/main/model-bf16-fc32-index-mtp1208.ninfer) · [WebUI 下载说明](docs/gui.md#webui) · [144 项矩阵](docs/assets/fly/matrix.csv)
+
+![fly MTP4 解码吞吐](docs/assets/fly/fly-mtp4.svg)
+
+双卡 85K XHigh 代码通过 258 项独立检查，自带 15 项测试中有一项失败、一项报错。另一个固定代码题双卡 85K 实测 451.33 tok/s。[配置和质量范围](docs/qwen4-release.md)。
+
+## v0.4.0 · Qwen4 DFlash2、自适应与四卡并发
+
+Qwen4-35B-A3B 在四张 NVLink V100-SXM2 16 GB 上实测，代码输入 2K／85K
+时，**原生 MTP4 为 607.7／545.3 tok/s，DF2-7 为 733.5／581.8 tok/s**。
+同机 1Cat 1.6.1 的 DF2-7 为 604.1／516.7。单请求贪心、关闭思考，每格预热后测一次。
+fly MTP4 预留 1M，其他组预留 256K。fly 使用 INT8-G64 KV，1Cat 使用 FP16 KV。
+
+原生 MTP4 另测 GPQA **19/20**，真实 DSH 最高输入 **69,353**，48 次工具调用均有返回。
+长回答有一处混淆文件路径与 JSON 属性。1M 容量下的满长质量仍待验证。
+
+关闭可选优化的对照中，1Cat DF2-7 在 85K 代码项测得 **602.8 tok/s**。
+
+![Qwen4 代码解码速度](docs/assets/qwen4-tp4/code-controls.svg)
+
+新建 **35B** 配置时，带内嵌索引和离线控制的完整 FC32 模型默认用 MTP4，W16 DF2 模型默认用固定 DF2-7。
+WebUI、PyQt GUI、TUI同时提供原生MTP4、自适应MTP4/DF2和四卡八并发预设。
+完整写作＋代码任务中，自适应超过两个原生模式；单独中文作文则是MTP4更快。
+八路同时解码为 **1604.49 tok/s**，同机1Cat为 **1565.80**；包含预填充
+和收尾的整批吞吐仍较低。
+
+![Qwen4四卡解码矩阵](docs/assets/qwen4-tp4/decode-on.svg)
+
+两套 XHigh 策略均在 GPQA 子集得到 19/20，并完成了超过 60K 输入的真实 DSH 工具任务。
+
+![XHigh phase](docs/assets/qwen4-tp4/phase.png)
+
+[下载v0.4.0](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.0) ·
+[完整配置、矩阵与质量范围](docs/qwen4-release.md) ·
+[双方关闭可选路径的对照](docs/assets/qwen4-tp4/decode-off.svg) ·
+[Docker](docs/docker.md#qwen4-35b-a3b)。
+模型需另行获取：公开的旧FC32 MTP文件 **不包含DF2**，新默认配置需要按
+[转换说明](docs/qwen4-release.md#model-acquisition-and-conversion)生成带伴随模型的容器。
 
 ## v0.3.1 · 四卡并发长注意力修复
 
@@ -54,19 +108,19 @@ Graph/eager 状态检查已通过。Split-D 和实验数值路径可能改变输
 
 | 路线 | 2K decode（tok/s） | 85K decode（tok/s） |
 |---|---:|---:|
-| NInfer TP2 MTP3 | 132.78 | 99.19 |
-| NInfer TP2 MTP4 | 147.52 | 117.12 |
-| NInfer TP2 DFlash2 / 7 | 113.63 | 87.74 |
-| NInfer TP4 MTP3 | 193.11 | 142.48 |
-| NInfer TP4 MTP4 | 220.24 | 193.89 |
-| NInfer TP4 DFlash2 / 7 | **252.66** | **219.34** |
-| NInfer TP4 DSpine / 15（实验性） | 94.00 | 78.40 |
+| fly TP2 MTP3 | 132.78 | 99.19 |
+| fly TP2 MTP4 | 147.52 | 117.12 |
+| fly TP2 DFlash2 / 7 | 113.63 | 87.74 |
+| fly TP4 MTP3 | 193.11 | 142.48 |
+| fly TP4 MTP4 | 220.24 | 193.89 |
+| fly TP4 DFlash2 / 7 | **252.66** | **219.34** |
+| fly TP4 DSpine / 15（实验性） | 94.00 | 78.40 |
 | 1Cat 1.5.4 TP4 MTP3 | 183.35 | 152.09 |
 | 1Cat 1.5.4 TP4 MTP4 | 167.34 | 158.23 |
 | 1Cat 1.5.4 TP4 DFlash2 / 7 | 233.87 | 167.35 |
 
 全部样本在思考阶段耗尽 4096 个输出 token。DFlash2 使用 7 个草稿时，
-NInfer 在这组任务的 2K、85K 解码速度分别高 8.0%、31.1%。两套引擎采用不同的 KV 格式和验证算术。
+fly 在这组任务的 2K、85K 解码速度分别高 8.0%、31.1%。两套引擎采用不同的 KV 格式和验证算术。
 [接受率与测量方法](docs/performance.md#tp2-and-tp4-xhigh-coding-decode).
 
 ## v0.2.2 · 单张 16 GB V100 运行 QUASAR
@@ -100,10 +154,10 @@ QUASAR NVFP4 / MTP4 在 TP2、TP4 使用 packed 批量投影、直接 packet 发
 实际平均 decode batch 均约 **1.23**。
 同机对照已更新为 **1Cat 1.5.2 / QUASAR NVFP4 / MTP4**，
 **2K/85K × 1/2/4/8 并发八项均已实测**。1Cat 使用 FP16 / E4M3-KV，按 HTTP 返回 token IDs 计数；
-与 NInfer 的 BF16 / INT8-G64 及 executor 计时面分列，不能作为同质量胜负。
-2K 八并发共同 decode 窗口中，NInfer TP4 的 executor 采样为 **1160.9 tok/s**，
+与 fly 的 BF16 / INT8-G64 及 executor 计时面分列，不能作为同质量胜负。
+2K 八并发共同 decode 窗口中，fly TP4 的 executor 采样为 **1160.9 tok/s**，
 1Cat 两轮 SSE 窗口为 **549.96 / 552.96 tok/s**，均值 **551.46**；
-包含 prefill 的整组吞吐分别为 NInfer **444.6**、1Cat **169.02 / 170.49 tok/s**。
+包含 prefill 的整组吞吐分别为 fly **444.6**、1Cat **169.02 / 170.49 tok/s**。
 85K 八并发两边都没有覆盖全部请求的共同 decode 窗口。1Cat 加入每请求 128-token prefill cap 后，
 按**活跃 decode 时间段并集**统计为 **92.17 tok/s**，不代表八路同时 decode；整组耗时 **322.04 s**。
 计时窗口、调度与 KV 容量差异见详细方法。
@@ -223,12 +277,12 @@ CUDA Graphs、chunk 2560，**快速数值路径均关闭**；无视觉配置开�
 
 | 历史 Q4_K_M 路线 | Decode tok/s | Prefill |
 |---|---:|---:|
-| NInfer，staging 路线，两次 | 50.68 ± 0.04 | 1251.44 tok/s |
+| fly，staging 路线，两次 | 50.68 ± 0.04 | 1251.44 tok/s |
 | LM Studio llama.cpp CUDA 2.33.0，一次 | 35.4977 | 185.374 秒 |
 
 它只能作为历史参考，**不能拿来算 QUASAR 的加速倍数**：模型、输出轨迹、通信方式和
-重复次数与当前成绩不同；NInfer 计时窗口为 128 tokens，LM 为 512。
-早期 512-token 输入的容量测试中，NInfer 约 60 tok/s，
+重复次数与当前成绩不同；fly 计时窗口为 128 tokens，LM 为 512。
+早期 512-token 输入的容量测试中，fly 约 60 tok/s，
 LM Studio 约 62.5–62.8 tok/s。[完整表格与条件](docs/llama-comparison.md)。
 
 ## 构建和启动
@@ -326,6 +380,15 @@ CLI 用 `build-v100/apps/ninfer`，相同推理参数加 `--prompt TEXT --max-ne
 主推路线是 **张量并行 TP2**。PP2 是单独的启动时配置，不计入以上 TP2 成绩。
 
 ## 致谢与许可
+
+### 算力赞助
+
+- [meglinge](mailto:qh984963655@outlook.com) 提供了一号四卡机，支持我们进行了一周多的开发和实测。
+- **胡桃的C137伺服器工坊** 提供了二号四卡机，支持我们并行开发与验证。
+
+[在爱发电请我喝杯咖啡 ☕](https://afdian.com/a/tuxjhtd)
+
+### 项目致谢
 
 本分支基于 [Neroued/ninfer](https://github.com/Neroued/ninfer)、RTX 3060 TP2 工作和
 [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100)，并参考了

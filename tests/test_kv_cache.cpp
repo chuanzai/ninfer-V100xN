@@ -184,6 +184,40 @@ int check_host_snapshot(ninfer::PagedKVPlaneOrder order, cudaStream_t stream) {
     return 0;
 }
 
+int check_ram_snapshot(cudaStream_t stream) {
+    ninfer::LayoutBuilder builder;
+    auto layout = ninfer::plan_paged_kv_pool(builder, {
+        .page_group_count = 4, .logical_page_capacity = 8, .table_rows = 1,
+        .planes = {{ninfer::DType::I8, 64, 2}, {ninfer::DType::FP16, 1, 2}}, .ram_enabled = true});
+    ninfer::DeviceArena arena(builder.finish(256));
+    ninfer::PagedKVPool pool({arena.base(), arena.capacity()}, layout);
+    auto lane = pool.reserve(4);
+    lane.bind_row(0, stream);
+    lane.set_ram_resident_limit(4);
+    lane.materialize_pages(4, stream);
+    std::vector<std::byte> original(lane.snapshot_bytes(4)), actual(original.size());
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        original[i] = static_cast<std::byte>((i * 13 + i / 127) % 251);
+    }
+    lane.import_pages(0, 4, original, stream);
+    lane.materialize_pages(6, stream);
+    auto saved = lane.ram_mapping();
+    if (saved.resident != std::vector<std::uint8_t>{0,0,1,1,1,1}) { return fail("missing RAM eviction"); }
+    std::vector<std::byte> image(lane.snapshot_bytes(6));
+    lane.export_pages(0, 6, image, stream);
+    lane.materialize_pages(8, stream);
+    lane.restore_ram_mapping(saved, false, stream);
+    lane.export_pages(0, 4, actual, stream);
+    if (actual != original) { return fail("RAM rewind lost a packed page"); }
+    lane.restore_ram_mapping(saved, true, stream);
+    lane.import_pages(0, 6, image, stream);
+    lane.require_pages(0, 4);
+    lane.materialize_pages(6, stream);
+    lane.export_pages(0, 4, actual, stream);
+    if (actual != original) { return fail("RAM branch promotion lost KV codes or scales"); }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -200,6 +234,7 @@ int main() {
 
     int failures = 0;
     ninfer::DeviceContext ctx(0);
+    failures += check_ram_snapshot(ctx.stream);
     failures += check_host_snapshot(ninfer::PagedKVPlaneOrder::PageMajor, ctx.stream);
     failures += check_host_snapshot(ninfer::PagedKVPlaneOrder::HeadMajor, ctx.stream);
 

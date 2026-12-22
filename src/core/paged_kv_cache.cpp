@@ -3,6 +3,7 @@
 #include "core/device.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -527,7 +528,39 @@ std::uint64_t PagedKVAllocation::ram_transfer_bytes() const noexcept {
     return ram_ ? ram_->transfers : 0;
 }
 
-void PagedKVAllocation::materialize_ram_pages(std::uint32_t pages, cudaStream_t stream) {
+PagedKVAllocation::RamMapping PagedKVAllocation::ram_mapping() const {
+    if (!ram_) { throw std::logic_error("RAM KV mapping requires a RAM allocation"); }
+    RamMapping result;
+    result.limit = ram_->resident_limit;
+    result.preferred = ram_->preferred;
+    result.resident.reserve(page_ids_.size());
+    for (auto id : page_ids_) { result.resident.push_back(id >= 0); }
+    return result;
+}
+
+void PagedKVAllocation::restore_ram_mapping(const RamMapping& mapping, bool replay, cudaStream_t stream) {
+    const auto pages = mapping.resident.size();
+    if (!ram_ || !pages || pages > pool_->logical_page_capacity() ||
+        !mapping.limit || mapping.limit > page_entitlement_ ||
+        std::count(mapping.resident.begin(), mapping.resident.end(), 1) !=
+            static_cast<std::ptrdiff_t>(std::min<std::size_t>(mapping.limit, pages))) {
+        throw std::invalid_argument("invalid RAM KV checkpoint mapping");
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    trim_pages(replay ? 0 : pages);
+    if (replay) {
+        page_ids_.resize(pages, -1);
+        // Nonresident payloads will be supplied by import_pages before execution.
+        for (std::size_t p = 0; p < pages; ++p) { ram_->archived[p] = !mapping.resident[p]; }
+    }
+    set_ram_resident_limit(mapping.limit);
+    require_pages(0, 0);
+    prefer_pages(mapping.preferred);
+    materialize_ram_pages(pages, stream, mapping.resident);
+}
+
+void PagedKVAllocation::materialize_ram_pages(std::uint32_t pages, cudaStream_t stream,
+                                               std::span<const std::uint8_t> restore) {
     if (pages < page_ids_.size() || pages > pool_->logical_page_capacity()) {
         throw std::invalid_argument("RAM KV materialize extent is invalid");
     }
@@ -551,6 +584,9 @@ void PagedKVAllocation::materialize_ram_pages(std::uint32_t pages, cudaStream_t 
             wanted[p] = true; ++count;
         }
     };
+    // Restored checkpoints carry the exact logical working set, independent
+    // of which physical slots the allocator returns for this branch.
+    for (std::uint32_t p = 0; p < restore.size(); ++p) { if (restore[p]) { add(p); } }
     // Every append page is mandatory, then a 4K recent band and a 512-token sink.
     // Existing selected pages stay physically in place. Original order is restored only in
     // the read table, never by moving resident payloads.
@@ -695,7 +731,7 @@ void resize_paged_kv_bundle(std::span<const PagedKVResize> changes) {
 
 namespace ninfer {
 std::size_t PagedKVAllocation::snapshot_bytes(std::uint32_t pages) const {
-    if (!pool_ || pool_->ram_enabled()) { throw std::logic_error("snapshot requires complete GPU KV"); }
+    if (!pool_) { throw std::logic_error("snapshot requires a KV allocation"); }
     std::size_t bytes = 0;
     for (const auto& plane : pool_->planes_) {
         bytes += plane.bytes() / pool_->page_group_count() * pages;
@@ -707,7 +743,8 @@ namespace {
 template <class HostByte>
 void transfer_kv_pages(const PagedKVPool& pool, std::span<const std::int32_t> ids,
                        std::uint32_t first, std::uint32_t count, std::span<HostByte> image,
-                       bool page_major, std::uint32_t image_pages, cudaStream_t stream) {
+                       bool page_major, std::uint32_t image_pages, cudaStream_t stream,
+                       std::byte* archive, std::span<const std::size_t> plane_offsets) {
     constexpr bool upload = std::is_const_v<HostByte>;
     std::size_t offset = 0;
     for (std::size_t index = 0; index < pool.plane_count(); ++index) {
@@ -719,6 +756,16 @@ void transfer_kv_pages(const PagedKVPool& pool, std::span<const std::int32_t> id
         for (std::size_t head = 0; head < heads; ++head) {
             for (std::uint32_t page = 0; page < count;) {
                 std::uint32_t run = 1;
+                if (ids[first + page] < 0) {
+                    if (!archive || !page_major) { throw std::logic_error("missing archived KV page"); }
+                    while (page + run < count && ids[first + page + run] < 0) { ++run; }
+                    auto* stored = archive + plane_offsets[index] + (first + page) * page_bytes;
+                    auto* host = image.data() + offset + page * page_bytes;
+                    if constexpr (upload) { std::memcpy(stored, host, run * page_bytes); }
+                    else { std::memcpy(host, stored, run * page_bytes); }
+                    page += run;
+                    continue;
+                }
                 while (page + run < count && ids[first + page + run] == ids[first + page] + run) { ++run; }
                 auto* gpu = static_cast<std::byte*>(plane.data) +
                     (page_major ? 0 : head * plane.nb[3]) + ids[first + page] * stride;
@@ -741,14 +788,18 @@ void PagedKVAllocation::export_pages(std::uint32_t first, std::uint32_t count,
     if (first > page_ids_.size() || count > page_ids_.size() - first ||
         image.size() != snapshot_bytes(count)) { throw std::invalid_argument("invalid KV snapshot range"); }
     transfer_kv_pages(*pool_, page_ids_, first, count, image,
-                      pool_->spec_.plane_order == PagedKVPlaneOrder::PageMajor, count, stream);
+                      pool_->spec_.plane_order == PagedKVPlaneOrder::PageMajor, count, stream,
+                      ram_ ? static_cast<std::byte*>(ram_->archive) : nullptr,
+                      ram_ ? std::span<const std::size_t>(ram_->plane_offsets) : std::span<const std::size_t>{});
 }
 void PagedKVAllocation::import_pages(std::uint32_t first, std::uint32_t count,
                                     std::span<const std::byte> image, cudaStream_t stream) {
     if (first > page_ids_.size() || count > page_ids_.size() - first ||
         image.size() != snapshot_bytes(count)) { throw std::invalid_argument("invalid KV restore range"); }
     transfer_kv_pages(*pool_, page_ids_, first, count, image,
-                      pool_->spec_.plane_order == PagedKVPlaneOrder::PageMajor, count, stream);
+                      pool_->spec_.plane_order == PagedKVPlaneOrder::PageMajor, count, stream,
+                      ram_ ? static_cast<std::byte*>(ram_->archive) : nullptr,
+                      ram_ ? std::span<const std::size_t>(ram_->plane_offsets) : std::span<const std::size_t>{});
 }
 void PagedKVAllocation::import_page_prefix(std::uint32_t first, std::uint32_t count,
                                            std::uint32_t image_pages,
@@ -758,6 +809,8 @@ void PagedKVAllocation::import_page_prefix(std::uint32_t first, std::uint32_t co
         throw std::invalid_argument("invalid KV image prefix");
     }
     transfer_kv_pages(*pool_, page_ids_, first, count, image,
-                      pool_->spec_.plane_order == PagedKVPlaneOrder::PageMajor, image_pages, stream);
+                      pool_->spec_.plane_order == PagedKVPlaneOrder::PageMajor, image_pages, stream,
+                      ram_ ? static_cast<std::byte*>(ram_->archive) : nullptr,
+                      ram_ ? std::span<const std::size_t>(ram_->plane_offsets) : std::span<const std::size_t>{});
 }
 } // namespace ninfer

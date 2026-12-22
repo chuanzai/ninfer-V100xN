@@ -58,7 +58,9 @@ int test_lru_and_delete() {
     ResponseStore store(2, 1ULL << 20);
     const ResponseContext root =
         append_response_context({}, {text_turn(ninfer::ChatRole::User, "root")});
-    store.put(record("resp_1", root));
+    auto screen = record("resp_1", root);
+    screen.compact_screen = true;
+    store.put(std::move(screen));
     const ResponseContext child =
         append_response_context(root, {text_turn(ninfer::ChatRole::Assistant, "child")});
     store.put(record("resp_2", child));
@@ -67,7 +69,7 @@ int test_lru_and_delete() {
                      append_response_context(root, {text_turn(ninfer::ChatRole::User, "fork")})));
 
     int failures = 0;
-    failures += check(store.get("resp_1") != nullptr, "get refreshes LRU recency");
+    failures += check(store.get("resp_1") && store.get("resp_1")->compact_screen, "LRU retains screen preprocessing mode");
     failures += check(store.get("resp_2") == nullptr, "least-recent response evicted");
     failures += check(store.get("resp_3") != nullptr, "new response retained");
     failures += check(store.size() == 2 && store.bytes() != 0, "store reports bounded usage");

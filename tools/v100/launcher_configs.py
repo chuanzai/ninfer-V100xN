@@ -41,6 +41,7 @@ def hardware_configuration(profile: str, artifact: str) -> tuple[dict, str]:
         'max_context': CONTEXT_256K, 'max_concurrency': concurrency,
         'kv_capacity': capacity, 'kv_dtype': 'int8',
         'prefill_chunk': chunk, 'spec': 'mtp', 'draft_tokens': 4,
+        'draft_selection': 'fixed', 'draft_selection_interval': 512,
         'adaptive_mtp': False, 'lm_head_draft': True, 'cuda_graph': True,
         'volta_fast_decode': True, 'volta_long_attention': long_attention,
         'esp_strength_percent': 0,
@@ -128,6 +129,6 @@ class ConfigurationLibrary:
         if (not isinstance(data, dict) or data.get('format') != 'ninfer-launcher-config' or
                 data.get('version') != 1 or not isinstance(data.get('name'), str) or
                 not data['name'].strip() or not isinstance(data.get('settings'), dict)):
-            raise ValueError('请选择 NInfer 配置 JSON 文件')
+            raise ValueError('请选择 fly 配置 JSON 文件')
         values = {key: value for key, value in data['settings'].items() if key not in PRIVATE_FIELDS}
         return data['name'].strip(), values

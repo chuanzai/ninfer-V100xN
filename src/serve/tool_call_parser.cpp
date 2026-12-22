@@ -14,7 +14,7 @@
 namespace ninfer::serve {
 namespace {
 
-using Json = nlohmann::json;
+using Json = nlohmann::ordered_json;
 
 std::string trim_ascii(std::string_view text) {
     std::size_t begin = 0;
@@ -24,6 +24,17 @@ std::string trim_ascii(std::string_view text) {
     std::size_t end = text.size();
     while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) { --end; }
     return std::string(text.substr(begin, end - begin));
+}
+
+std::string parameter_text(std::string_view text) {
+    if (!text.starts_with('\n') && !text.starts_with("\r\n")) { return trim_ascii(text); }
+    if (text.ends_with('\n')) {
+        text.remove_prefix(text.starts_with("\r\n") ? 2 : 1);
+        if (text.ends_with("\r\n")) { text.remove_suffix(2); }
+        else if (text.ends_with('\n')) { text.remove_suffix(1); }
+        return std::string(text);
+    }
+    return trim_ascii(text);
 }
 
 std::string rtrim_ascii(std::string_view text) {
@@ -193,7 +204,11 @@ bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name
                 // surrounding grammar can continue with a sibling or call end.
                 if (starts_with_at(text, after, kParamOpen) ||
                     consume_call_close(text, call_end)) {
-                    const std::string raw = trim_ascii(text.substr(value_begin, pos - value_begin));
+                    // Keep the quoted-tag-aware extraction from upstream (fix #9), then apply
+                    // our schema-aware decoder so Python-style typed scalars (True/False/None)
+                    // are not forwarded as strings. parse_parameter_value already tries strict
+                    // JSON first, so this is a superset of the upstream behaviour.
+                    const std::string raw = parameter_text(text.substr(value_begin, pos - value_begin));
                     args[key] = parse_parameter_value(raw, encodings.admits_string(name, key));
                     pos = after;
                     break;

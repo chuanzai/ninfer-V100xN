@@ -1,5 +1,28 @@
 # QUASAR NVFP4 performance
 
+## Qwen4 TP4 DF2 and adaptive matrix
+
+The 2026-12-16 same-host comparison covers actual 2048/85000 input tokens,
+nine task families and fly MTP4/DF2-7/adaptive versus 1Cat 1.6.1 MTP4/DF2-7.
+The control chart disables optional short dense attention and row-prefill switches
+on both engines. fly uses INT8-G64 KV; 1Cat uses FP16 KV. Output arithmetic
+and continuations differ. EOS is ignored for the 512 timed decode tokens;
+these are throughput measurements, not quality scores.
+
+![Qwen4 control decode matrix](assets/qwen4-tp4/decode-off.svg)
+
+![Qwen4 control cold TTFT](assets/qwen4-tp4/ttft-off.svg)
+
+[Complete settings, enabled-path chart, adaptive full completions and C8 limits](qwen4-release.md).
+
+Subsequent same-length-warmed coding trials adapt W16 long decode and
+head-local verification to DF2-7: **731.051/534.989 committed tok/s at
+2K/85K**, versus the remeasured baseline729.823/301.664. Grouped QSA measures
+727.142/535.478 and has no established additional material gain. These private
+profiles change long-context output and have no new GPQA/DSH qualification.
+[Adaptation settings, repetitions and limits](qwen4-release.md#df2-long-context-adaptation-measurements).
+
+
 ## v0.2.2 single V100 16 GB
 
 QUASAR NVFP4 v3, TP1/MTP4, one cold greedy request with the same 85,000 code-token IDs,
@@ -118,13 +141,13 @@ Sampling uses temperature 1, top-k 20, top-p 0.95, seed 42 and zero presence/fre
 penalties. Capacity is 98304, prefix reuse is disabled, and the generation cap is 4096
 with natural EOS. Thinking can consume the entire output budget. A run that reaches
 the cap while still reasoning measures thinking decode through that cutoff.
-Throughput counts committed tokens after the first. NInfer times decode and state commit
+Throughput counts committed tokens after the first. fly times decode and state commit
 inside the Engine. 1Cat uses the interval from first to last committed output from its
 engine core. These sampling implementations and target precisions can yield different
 continuations and acceptance. This is a single-request speed comparison.
 
 The host has four NVLink-connected Tesla V100-SXM2 16 GB GPUs at their 300 W limits.
-NInfer uses the QUASAR .ninfer artifact, complete INT8 group-64 KV, the optimized MTP
+fly uses the QUASAR .ninfer artifact, complete INT8 group-64 KV, the optimized MTP
 head and both Volta profiles. MTP and DFlash2 use target CUDA Graphs. The DSpine
 experiment runs the target eagerly and replays the draft block with a CUDA Graph.
 1Cat 1.5.4 uses the QUASAR Hugging
@@ -136,17 +159,17 @@ prefill chunk or batch limit. Each row has one measured request per length.
 
 | Backend | 2K decode (tok/s) | 2K acceptance | 85K decode (tok/s) | 85K acceptance |
 |---|---:|---:|---:|---:|
-| NInfer TP2 MTP3 | 132.78 | 46.12% | 99.19 | 48.14% |
-| NInfer TP2 MTP4 | 147.52 | 45.22% | 117.12 | 39.98% |
-| NInfer TP2 DFlash2 (7 drafts) | 113.63 | 28.61% | 87.74 | 24.99% |
-| NInfer TP4 MTP3 | 193.11 | 44.13% | 142.48 | 44.92% |
-| NInfer TP4 MTP4 | 220.24 | 36.65% | 193.89 | 38.48% |
-| NInfer TP4 DFlash2 (7 drafts, initial port) | 151.83 | 27.30% | 107.81 | 25.63% |
-| NInfer TP4 DFlash2 (7 drafts, sampled lattice and wide attention) | 202.58 | 37.51% | 182.99 | 41.87% |
-| NInfer TP4 DFlash2 (7 drafts, plus verifier input reuse) | 213.92 | 37.51% | 191.12 | 41.87% |
-| NInfer TP4 DFlash2 (7 drafts, fused verifier norm and peer gather) | 235.19 | 37.51% | 207.13 | 41.87% |
-| NInfer TP4 DFlash2 (7 drafts, retained draft K/V kernels) | **252.66** | 37.51% | **219.34** | 41.87% |
-| NInfer TP4 DSpine (15 drafts, experimental) | 94.00 | 16.25% | 78.40 | 16.25% |
+| fly TP2 MTP3 | 132.78 | 46.12% | 99.19 | 48.14% |
+| fly TP2 MTP4 | 147.52 | 45.22% | 117.12 | 39.98% |
+| fly TP2 DFlash2 (7 drafts) | 113.63 | 28.61% | 87.74 | 24.99% |
+| fly TP4 MTP3 | 193.11 | 44.13% | 142.48 | 44.92% |
+| fly TP4 MTP4 | 220.24 | 36.65% | 193.89 | 38.48% |
+| fly TP4 DFlash2 (7 drafts, initial port) | 151.83 | 27.30% | 107.81 | 25.63% |
+| fly TP4 DFlash2 (7 drafts, sampled lattice and wide attention) | 202.58 | 37.51% | 182.99 | 41.87% |
+| fly TP4 DFlash2 (7 drafts, plus verifier input reuse) | 213.92 | 37.51% | 191.12 | 41.87% |
+| fly TP4 DFlash2 (7 drafts, fused verifier norm and peer gather) | 235.19 | 37.51% | 207.13 | 41.87% |
+| fly TP4 DFlash2 (7 drafts, retained draft K/V kernels) | **252.66** | 37.51% | **219.34** | 41.87% |
+| fly TP4 DSpine (15 drafts, experimental) | 94.00 | 16.25% | 78.40 | 16.25% |
 | 1Cat 1.5.4 TP4 MTP3 | 183.35 | 50.64% | 152.09 | 44.02% |
 | 1Cat 1.5.4 TP4 MTP4 | 167.34 | 37.14% | 158.23 | 42.53% |
 | 1Cat 1.5.4 TP4 DFlash2 (7 drafts) | 233.87 | 31.81% | 167.35 | 26.31% |
@@ -197,7 +220,7 @@ The throughput includes reasoning and content. Script validation covers JavaScri
 Four NVLink-connected V100-SXM2 16 GB GPUs at 300 W, QUASAR NVFP4 v3, CUDA Graphs
 enabled and prefix reuse disabled. Each engine receives identical saved prompt IDs for
 each case. Context capacity is 98,304 and the prefill chunk or batch limit is 1,024.
-NInfer uses both Volta profiles and INT8 group-64 KV. The retained 1Cat-vLLM 1.5.4
+fly uses both Volta profiles and INT8 group-64 KV. The retained 1Cat-vLLM 1.5.4
 control uses FP16 activations, INT8 per-token-head KV for MTP4 and E4M3 KV for
 seven-draft DFlash2.
 
@@ -205,19 +228,19 @@ The no-thinking code task implements a C++20 task queue. The xhigh code task is
 the frontend exercise above. Non-code uses the Chinese science-fiction story
 at both effort levels. No-thinking runs use greedy decoding for 512 output
 tokens. Xhigh uses temperature 1, top-k 20, top-p 0.95, seed 42 and a limit of
-4,096 output tokens. All xhigh runs reach that limit. NInfer MTP4 at 85K on the
+4,096 output tokens. All xhigh runs reach that limit. fly MTP4 at 85K on the
 story task closes thinking after 3,557 reasoning tokens.
 [No-thinking code fixture](assets/tp4-concurrency/prompts/README.md) ·
 [Xhigh frontend task](../tools/v100/dspine/frontend-task.txt) ·
 [Chinese story workload](#chinese-story).
-Rates are committed decode tok/s after the first token. NInfer counts decode and state
-commit. 1Cat uses engine-core timestamps. NInfer code/off is the mean of two cold runs at
+Rates are committed decode tok/s after the first token. fly counts decode and state
+commit. 1Cat uses engine-core timestamps. fly code/off is the mean of two cold runs at
 each input length. Every other cell holds one measurement. Results compare throughput on
 these workloads with different activation/KV arithmetic and sampled continuations.
 
 ![TP4 committed decode throughput across input lengths, thinking modes and tasks](assets/ninfer-tp4-decode.svg)
 
-| Task | Thinking | Input | NInfer MTP4 | 1Cat MTP4 | NInfer DFlash2 | 1Cat DFlash2 |
+| Task | Thinking | Input | fly MTP4 | 1Cat MTP4 | fly DFlash2 | 1Cat DFlash2 |
 |---|---|---:|---:|---:|---:|---:|
 | Code | off | 2,048 | 409.78 | 324.95 | 375.76 | 406.13 |
 | Code | off | 85,000 | 326.23 | 275.74 | 287.63 | 306.51 |
@@ -238,7 +261,7 @@ no new GPQA measurement. [8K/C8 release verification](tp4.md#v030-8k-c8-release-
 Release **v0.2.1** extends the packed-batch and packet/norm work to QUASAR TP4.
 The complete-code campaign compares four-card NVLink, two cards from that same NVLink host,
 the local two-card PCIe P2P route without NVLink, and the same remote host's **1Cat 1.5.2**.
-The eight 1Cat cases were measured on **2026-11-08**; the NInfer results are retained from
+The eight 1Cat cases were measured on **2026-11-08**; the fly results are retained from
 2026-11-05 with the same complete prompt IDs and output budgets.
 The remote host uses V100-SXM2 16 GB cards with complete pairwise NV2, driver 570.211.01,
 CUDA 12.8 / SM70 and its existing 300 W limits. No clocks or limits are changed.
@@ -253,7 +276,7 @@ requests, with MTP4, greedy sampling and exactly 512 generated tokens per reques
 Loading and graph-path warmup are excluded.
 [Prompt construction and saved IDs](assets/tp4-concurrency/prompts/README.md).
 
-NInfer uses QUASAR NVFP4 v3, BF16 activations, complete INT8 group-64 KV, optimized proposal,
+fly uses QUASAR NVFP4 v3, BF16 activations, complete INT8 group-64 KV, optimized proposal,
 CUDA Graphs, both experimental numerical profiles, 1024-token prefill chunks and one decode
 round between prefill chunks. Its main matrix has **180000 shared KV tokens**. Only two
 85000-input / 512-output requests fit at a time; C4/C8 are offered concurrency, not a promise
@@ -262,7 +285,7 @@ reported. The 1Cat control uses the existing **QUASAR NVFP4 Hugging Face** check
 E4M3 KV, MTP4, chunk 1024, max-model-len 180000, max-num-seqs 8 and GPU memory utilization
 0.88. Explicit KV allocation is **2.5 GiB/rank for 2K**, **7 GiB/rank for 85K**;
 startup reports **262135 / 735728 physical KV tokens**, respectively. Max-model-len is not a
-shared-pool limit. These differ from both NInfer's 180000-token main matrix and its
+shared-pool limit. These differ from both fly's 180000-token main matrix and its
 688000-token capacity control, so the long-input scheduling comparisons also differ in capacity.
 The downloaded **1.5.2+cu128** wheel uses an isolated environment with torch 2.10.0+cu128,
 TileLang 0.1.10 / apache-tvm-ffi 0.1.10 and transformers 5.22.1; the original environment is
@@ -271,17 +294,17 @@ unchanged. All main-matrix cases use default long-prefill scheduling. The source
 The superseded 1.5.1 concurrency matrix used AWQ INT4, so changes from it are not a
 version-only speed comparison.
 
-**Timing surfaces:** NInfer's headline rate is committed tokens after each request's first
+**Timing surfaces:** fly's headline rate is committed tokens after each request's first
 output divided by summed executor decode-round wall time, including commit/publication and
 excluding prefill and between-round waits. The common all-live rate uses complete nominal
-10 ms executor sample intervals for NInfer and returned HTTP SSE token IDs for 1Cat; no
+10 ms executor sample intervals for fly and returned HTTP SSE token IDs for 1Cat; no
 rate is reported if the streams never share a decode window. Whole-wave throughput includes
 prefill and queueing for every request. 1Cat's request-capacity estimate is C times total
 post-first-chunk tokens divided by summed per-request client decode lifetimes. It is not the
-same measurement as NInfer's executor rate. Do not divide these headline rates to claim an
+same measurement as fly's executor rate. Do not divide these headline rates to claim an
 equal-quality win. MTP acceptance is accepted draft tokens divided by proposed draft tokens,
 not the fraction of output supplied by MTP.
-For NInfer, the compact report also derives a request-capacity estimate from C times all
+For fly, the compact report also derives a request-capacity estimate from C times all
 post-first-token outputs divided by summed request `(total - TTFT)` lifetimes. It includes
 intervening prefill stalls, unlike executor-round throughput; its timestamps are Engine-side,
 whereas 1Cat's are client-side. Whole-wave and common-window results remain separate.
@@ -327,7 +350,7 @@ steady decode: cold prefill still staggers the requests. Acceptance is 3012/4260
 so this is also not an equal-output isolated capacity speedup. A preceding 720000-token
 startup probe is rejected by the runtime reservation check, short by approximately
 211 MiB; it is retained as a failed capacity probe, not a throughput measurement.
-The main matrix keeps 180000 shared KV on every NInfer route.
+The main matrix keeps 180000 shared KV on every fly route.
 
 **Same-prompt software control:** the frozen implementation preceding this TP4 batch
 work is rerun on the same remote host with the exact complete 2K prompt and C8 options.
@@ -357,7 +380,7 @@ The main matrix uses one completed wave per case. The 2K/C8 repeat measures
 **552.957 tok/s**, versus the first wave's **549.956**; mean **551.457 ± 2.122**
 (sample standard deviation), pooled draft acceptance **6161/8124 = 75.84%**.
 The two whole waves take **24.234 / 24.025 s**, averaging **169.754 output tok/s**.
-NInfer TP4's retained 2K/C8 common sampled window is **1160.949 tok/s**, with whole-wave
+fly TP4's retained 2K/C8 common sampled window is **1160.949 tok/s**, with whole-wave
 **444.619 tok/s**. These common-window measurements are short samples with different
 sampling/timing surfaces, not sustained-load or equal-quality results.
 
@@ -374,7 +397,7 @@ lack a common window across all eight requests. [Scheduling, capacity and teleme
 The chart presents the named timing surfaces separately rather than treating a request-capacity
 estimate as observed total throughput. [Compact measurements](assets/tp4-concurrency/quasar-concurrency.json)
 retain all 32 main cases, per-input 1Cat KV settings, the 2K/C8 repeat, long-prefill controls,
-NInfer capacity/software controls and release-repeat equality flags. Every completed response
+fly capacity/software controls and release-repeat equality flags. Every completed response
 passes the requested prompt/output token-ID and usage counts, with zero cached prompt tokens.
 
 The implementation retains one original weight image. TP4 T9..64 projections reuse packed
@@ -395,7 +418,7 @@ exact replay logits/counters and committed-frontier checks pass. These are numer
 state checks, not answer-quality qualification. Changed reductions can alter output and MTP
 acceptance; **no new GPQA or universal losslessness claim**. Long/fast remain default-off.
 
-Reproduce NInfer from a Release SM70 build with `NINFER_BUILD_BENCHMARKS=ON`:
+Reproduce fly from a Release SM70 build with `NINFER_BUILD_BENCHMARKS=ON`:
 
 ```bash
 python3 tools/v100/bench_concurrency.py \
@@ -695,7 +718,7 @@ its real-shape regression passes initcheck. No current-combination GPQA was run.
 In this historical **220 W / 1200 MHz** campaign, the same host's **1cat-vllm 1.5.1**,
 using the same 85K token IDs, MTP4, output
 budget and single-request settings, measures **98.249 / 102.509**, mean **100.379 ± 3.012**
-committed wall tok/s. Its first token averages **35.9378 s**, versus NInfer's **36.4077 s**;
+committed wall tok/s. Its first token averages **35.9378 s**, versus fly's **36.4077 s**;
 its whole request averages **41.0408 s**. It uses FP16/E4M3 KV, versus BF16/INT8 group-64
 here; the captured comparison diverges after 325 shared output IDs. These are aligned
 workload measurements, not equal-precision or equal-quality results. Its original launcher

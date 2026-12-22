@@ -49,7 +49,7 @@ struct VisionFlashWorkspace {
 // launches, so there is no mask, and the kernel clamps its last KV iteration to
 // ne11, so the key extent is not padded either.
 template <class Allocator>
-VisionFlashWorkspace allocate_vision_flash_workspace(Allocator& allocator, std::int32_t patches) {
+VisionFlashWorkspace allocate_vision_flash_workspace(Allocator& allocator, std::int32_t patches, bool host_estimate=false) {
     constexpr std::int32_t d       = detail::kVisionFlashPaddedHeadDim;
     const std::int32_t staged_rows = detail::vision_attention_volta_flash_staged_rows(patches);
 
@@ -60,7 +60,7 @@ VisionFlashWorkspace allocate_vision_flash_workspace(Allocator& allocator, std::
         allocator.alloc(DType::FP32, {d, kHeads, staged_rows}),
         allocator.alloc(DType::FP32,
                         {2, static_cast<std::int32_t>(
-                                detail::vision_attention_volta_flash_meta_elements(patches))}),
+                                detail::vision_attention_volta_flash_meta_elements(patches, host_estimate))}),
     };
 }
 
@@ -122,7 +122,7 @@ void require_qkv(const Tensor& tensor, std::int32_t patches, const char* name) {
 std::size_t vision_attention_workspace_capacity_bytes(std::int32_t min_patches,
                                                       std::int32_t max_patches,
                                                       std::int32_t min_segments,
-                                                      std::int32_t max_segments) {
+                                                      std::int32_t max_segments, [[maybe_unused]] bool host_estimate) {
     if (min_patches <= 0 || max_patches < min_patches || min_segments <= 0 ||
         max_segments < min_segments || min_segments > max_patches) {
         throw std::invalid_argument("vision_attention workspace: invalid execution envelope");
@@ -135,7 +135,7 @@ std::size_t vision_attention_workspace_capacity_bytes(std::int32_t min_patches,
     // only. Reporting both would over-declare and break the high-water contract
     // the caller checks.
     (void)segments;
-    (void)allocate_vision_flash_workspace(layout, max_patches);
+    (void)allocate_vision_flash_workspace(layout, max_patches, host_estimate);
 #else
     (void)allocate_workspace(layout, max_patches, segments);
 #endif // NINFER_VOLTA_BUILD
@@ -179,6 +179,13 @@ void vision_attention(const Tensor& q, const Tensor& k, const Tensor& v, const T
 void vision_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                       std::int32_t segment_length, WorkspaceArena& workspace, Tensor& out,
                       cudaStream_t stream) {
+    vision_attention_rows(q,k,v,segment_length,0,q.ne[2],workspace,out,stream);
+}
+
+void vision_attention_rows(const Tensor& q,const Tensor& k,const Tensor& v,int segment_length,
+                           int first,int rows,WorkspaceArena& workspace,Tensor& out,cudaStream_t stream){
+    if(first<0 || rows<=0 || first>q.ne[2]-rows)
+        throw std::invalid_argument("vision_attention: invalid query range");
     const std::int32_t patches = q.ne[2];
     if (patches <= 0) { throw std::invalid_argument("vision_attention: P must be positive"); }
     require_qkv(q, patches, "q");
@@ -198,8 +205,9 @@ void vision_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     detail::vision_attention_volta_flash_launch(q, k, v, bounds.data(),
                                                 patches / segment_length, staging.q_f32,
                                                 staging.k_f16, staging.v_f16, staging.out_f32,
-                                                staging.dst_meta, out, stream);
+                                                staging.dst_meta, out, stream,first,rows);
 #else
+    if(first || rows!=patches)throw std::invalid_argument("query partitions require Volta");
     (void)workspace;
     detail::vision_attention_uniform_launch(q, k, v, segment_length, out, stream);
 #endif // NINFER_VOLTA_BUILD

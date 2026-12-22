@@ -36,6 +36,20 @@ def write_executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def place_sponsors(repo: Path) -> None:
+    """Keep credits directly below the newest release when older entries move down."""
+    for name, heading in (('README.md', 'Sponsors and thanks'), ('README.zh-CN.md', '赞助与致谢')):
+        path = repo / name
+        text = path.read_text()
+        sections = re.split(r'(?=^## )', text, flags=re.M)
+        credits = next(section for section in sections if section.startswith(f'## {heading}\n'))
+        sections.remove(credits)
+        sections.insert(2, credits)
+        updated = ''.join(sections)
+        if updated != text:
+            path.write_text(updated)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
@@ -49,6 +63,7 @@ def main() -> None:
         parser.error('this packager targets Linux x86_64')
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version):
         parser.error('--version must be a numeric release version, such as 0.2.0')
+    place_sponsors(repo)
     build = args.build.resolve()
     cache = (build / 'CMakeCache.txt').read_text()
     if not re.search(r'^CMAKE_CUDA_ARCHITECTURES:[^=]+=70$', cache, re.M):
@@ -80,7 +95,7 @@ def main() -> None:
     for soname, source in sorted(libraries.items()):
         shutil.copy2(source.resolve(), destination / 'lib' / soname)
     # Include the launchers and the two shipped user configurations, without model weights.
-    for file in ('ninfer_tui.py', 'ninfer_gui.py', 'ninfer_web.py', 'gui_cache.py', 'launcher_command.py',
+    for file in ('ninfer_tui.py', 'ninfer_gui.py', 'ninfer_web.py', 'qwen4_download.py', 'gui_cache.py', 'launcher_command.py',
                  'launcher_sampling.py', 'launcher_model.py', 'launcher_configs.py', 'launcher_resources.py'):
         shutil.copy2(repo / 'tools/v100' / file, destination / 'tools/v100' / file)
     shutil.copytree(repo / 'tools/v100/configs', destination / 'tools/v100/configs')
