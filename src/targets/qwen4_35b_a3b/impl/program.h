@@ -42,6 +42,14 @@ public:
                                std::span<const std::uint8_t> terminal,std::span<const std::uint8_t> cancelled);
     void abort_lane(std::uint32_t lane)noexcept;
     bool has_retained_lane(std::uint32_t lane)const noexcept;
+    // Mirrors the qwen3_6 Program surface used by the generic ConcurrentExecutor.
+    // Qwen4 keeps its prefix state in RAM (checkpoints + branches) and has no
+    // disk archive, so the archive methods report "not supported" rather than
+    // serializing anything; the service only logs the returned stats.
+    [[nodiscard]] std::uint32_t retained_frontier_lane(std::uint32_t lane)const noexcept;
+    PrefixArchiveStats save_prefix_archive(const std::string&,std::size_t,
+                                           const PrefixArchiveStamp&);
+    PrefixArchiveStats load_prefix_archive(const std::string&,const PrefixArchiveStamp&);
     void evict_retained_lane(std::uint32_t lane);
     GenerationTimings generation_timings_lane(std::uint32_t)const noexcept;
     const SpeculativeStats& speculative_stats_lane(std::uint32_t)const noexcept;

@@ -977,6 +977,23 @@ void Program::abort_lane(std::uint32_t lane)noexcept{
 bool Program::has_retained_lane(std::uint32_t lane)const noexcept{
     return lane<lanes_.size() && !lanes_[lane]->active && !lanes_[lane]->retained_ids.empty();
 }
+std::uint32_t Program::retained_frontier_lane(std::uint32_t lane)const noexcept{
+    // Qwen4 has no separately tracked execution frontier; the retained token
+    // count is the amount of reusable prefix this lane holds.
+    return lane<lanes_.size() && !lanes_[lane]->active ?
+               static_cast<std::uint32_t>(lanes_[lane]->retained_ids.size()) : 0;
+}
+PrefixArchiveStats Program::save_prefix_archive(const std::string&,std::size_t,
+                                                 const PrefixArchiveStamp&){
+    PrefixArchiveStats stats;
+    stats.message="prefix archive is not supported by the Qwen4 target (RAM prefix only)";
+    return stats;
+}
+PrefixArchiveStats Program::load_prefix_archive(const std::string&,const PrefixArchiveStamp&){
+    PrefixArchiveStats stats;
+    stats.message="prefix archive is not supported by the Qwen4 target (RAM prefix only)";
+    return stats;
+}
 void Program::evict_retained_lane(std::uint32_t lane){
     if(lane>=lanes_.size() || lanes_[lane]->active)throw std::logic_error("invalid Qwen4 retained-lane eviction");
     lanes_[lane]->clear_prefix();
