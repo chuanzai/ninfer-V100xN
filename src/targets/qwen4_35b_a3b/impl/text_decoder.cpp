@@ -1,6 +1,7 @@
 #include "targets/qwen4_35b_a3b/impl/vision_cache.h"
 #include "ninfer/ops/gdn_record_batch.h"
 #include "targets/qwen4_35b_a3b/impl/text_decoder.h"
+#include "targets/qwen4_35b_a3b/impl/draft_vocab_cjk.h"
 #include "targets/qwen4_35b_a3b/impl/frontend.h"
 
 #include "core/layout.h"
@@ -45,6 +46,7 @@
 #include <chrono>
 #include <compare>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 #include <map>
@@ -77,6 +79,17 @@ constexpr int long_retention_min_position=32768;
 constexpr int long_target_refresh_rounds=6;
 static_assert(long_causal_prompt_tail<ops::kCausalProposalMaxHistory);
 static_assert(ops::kGqaShortDensePositionLimit<=ops::kCausalProposalMaxHistory);
+bool draft_cjk_vocab_enabled(){
+    static const bool enabled=[]{
+        const char* value=std::getenv("NINFER_QWEN4_CJK_VOCAB");
+        return !value || (value[0]!='0' && value[0]!='f' && value[0]!='F' && value[0]!='n' && value[0]!='N');
+    }();
+    return enabled;
+}
+bool is_draft_cjk_token(int id){
+    return draft_cjk_vocab_enabled() &&
+        std::binary_search(kDraftVocabCjkTokens.begin(),kDraftVocabCjkTokens.end(),static_cast<std::int32_t>(id));
+}
 enum class Vocabulary { Full, Proposal, Aligned };
 enum class CausalProposalProfile { None, Short, Long };
 using LongSelection=ops::LongHeadLocalSelection;
@@ -1113,11 +1126,11 @@ public:
         for(int r=0;r<ranks_;++r){
             auto& ids=selected[r];
             for(int row=0;row<shard;++row){const int id=Config::head_token(r,row,ranks_,early_verify_);
-                if(id<common_proposal_tokens || (id>=248044 && id<=248076) || frequency[id])ids.push_back(id);
+                if(id<common_proposal_tokens || (id>=248044 && id<=248076) || is_draft_cjk_token(id) || frequency[id])ids.push_back(id);
             }
             if(ids.empty())ids.push_back(Config::head_token(r,0,ranks_,early_verify_));
             std::sort(ids.begin(),ids.end(),[&](int a,int b){
-                const auto priority=[&](int id){return id<common_proposal_tokens || (id>=248044 && id<=248076);};
+                const auto priority=[&](int id){return id<common_proposal_tokens || (id>=248044 && id<=248076) || is_draft_cjk_token(id);};
                 if(priority(a)!=priority(b))return priority(a)>priority(b);
                 if(frequency[a]!=frequency[b])return frequency[a]>frequency[b];return a<b;
             });
