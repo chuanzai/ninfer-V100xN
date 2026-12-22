@@ -79,16 +79,21 @@ constexpr int long_retention_min_position=32768;
 constexpr int long_target_refresh_rounds=6;
 static_assert(long_causal_prompt_tail<ops::kCausalProposalMaxHistory);
 static_assert(ops::kGqaShortDensePositionLimit<=ops::kCausalProposalMaxHistory);
-bool draft_cjk_vocab_enabled(){
-    static const bool enabled=[]{
+int draft_cjk_vocab_mode(){
+    static const int mode=[]{
         const char* value=std::getenv("NINFER_QWEN4_CJK_VOCAB");
-        return !value || (value[0]!='0' && value[0]!='f' && value[0]!='F' && value[0]!='n' && value[0]!='N');
+        if(!value || !*value || value[0]=='0' || value[0]=='f' || value[0]=='F' || value[0]=='n' || value[0]=='N')return 0;
+        char* end=nullptr;const long parsed=std::strtol(value,&end,10);
+        return end!=value && parsed>0?static_cast<int>(parsed):1;
     }();
-    return enabled;
+    return mode;
 }
 bool is_draft_cjk_token(int id){
-    return draft_cjk_vocab_enabled() &&
-        std::binary_search(kDraftVocabCjkTokens.begin(),kDraftVocabCjkTokens.end(),static_cast<std::int32_t>(id));
+    const int mode=draft_cjk_vocab_mode();
+    if(mode==0)return false;
+    if(mode==1)return std::binary_search(kDraftVocabCjkTokens.begin(),kDraftVocabCjkTokens.end(),static_cast<std::int32_t>(id));
+    const auto end=std::lower_bound(kDraftVocabCjkHanTokens.begin(),kDraftVocabCjkHanTokens.end(),static_cast<std::int32_t>(mode));
+    return std::binary_search(kDraftVocabCjkHanTokens.begin(),end,static_cast<std::int32_t>(id));
 }
 enum class Vocabulary { Full, Proposal, Aligned };
 enum class CausalProposalProfile { None, Short, Long };
