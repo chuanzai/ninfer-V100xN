@@ -121,11 +121,47 @@ constexpr std::string_view kFunctionClose = "</function>";
 constexpr std::string_view kParamOpen     = "<parameter=";
 constexpr std::string_view kParamClose    = "</parameter>";
 
-bool is_call_open(std::string_view text, std::size_t pos) {
-    if (!starts_with_at(text, pos, kToolOpen)) { return false; }
+// Qwen4 偶尔在并行的第二个调用块里丢掉 "<function" / "<parameter" 前缀：
+//   <tool_call>=bash>
+//   <command>
+//   ...</parameter>
+//   <parameter=description>...</parameter></function></tool_call>
+// 修复模式（repair）只在严格解析失败后重试，接受这种残缺拼写。
+std::size_t call_open_name_begin(std::string_view text, std::size_t pos, bool repair) {
+    if (!starts_with_at(text, pos, kToolOpen)) { return 0; }
     pos += kToolOpen.size();
     skip_ws(text, pos);
-    return starts_with_at(text, pos, kFunctionOpen);
+    if (starts_with_at(text, pos, kFunctionOpen)) { return pos + kFunctionOpen.size(); }
+    if (repair && pos < text.size() && text[pos] == '=') { return pos + 1; }
+    return 0;
+}
+
+bool is_call_open(std::string_view text, std::size_t pos, bool repair = false) {
+    return call_open_name_begin(text, pos, repair) != 0;
+}
+
+bool match_param_open(std::string_view text, std::size_t pos, bool repair, std::string& key,
+                      std::size_t& value_begin) {
+    if (starts_with_at(text, pos, kParamOpen)) {
+        const std::size_t key_begin = pos + kParamOpen.size();
+        const std::size_t key_end   = text.find('>', key_begin);
+        if (key_end == std::string_view::npos || key_end == key_begin) { return false; }
+        key.assign(text.substr(key_begin, key_end - key_begin));
+        value_begin = key_end + 1;
+        return true;
+    }
+    if (!repair || pos >= text.size() || text[pos] != '<') { return false; }
+    std::size_t cursor                  = pos + 1;
+    const std::size_t key_begin         = cursor;
+    while (cursor < text.size() &&
+           (std::isalnum(static_cast<unsigned char>(text[cursor])) != 0 || text[cursor] == '_' ||
+            text[cursor] == '-')) {
+        ++cursor;
+    }
+    if (cursor == key_begin || cursor >= text.size() || text[cursor] != '>') { return false; }
+    key.assign(text.substr(key_begin, cursor - key_begin));
+    value_begin = cursor + 1;
+    return true;
 }
 
 bool consume_call_close(std::string_view text, std::size_t& pos) {
@@ -147,16 +183,14 @@ struct ParseContext {
 
 bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name_length,
                    ToolCall& out, ParseContext& context, const ToolParameterEncodings& encodings,
-                   unsigned nesting = 0) {
+                   unsigned nesting = 0, bool repair = false) {
     if (nesting == 64) {
         context.nesting_limit = true;
         return false;
     }
-    if (!is_call_open(text, pos)) { return false; }
-    pos += kToolOpen.size();
-    skip_ws(text, pos);
-    const std::size_t name_begin = pos + kFunctionOpen.size();
-    const std::size_t name_end   = text.find('>', name_begin);
+    const std::size_t name_begin = call_open_name_begin(text, pos, repair);
+    if (name_begin == 0) { return false; }
+    const std::size_t name_end = text.find('>', name_begin);
     if (name_end == std::string_view::npos || name_end == name_begin) { return false; }
     const std::string name = std::string(text.substr(name_begin, name_end - name_begin));
     if (!valid_function_name(name, max_name_length)) { return false; }
@@ -166,12 +200,9 @@ bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name
     for (;;) {
         skip_ws(text, pos);
         if (consume_call_close(text, pos)) { break; }
-        if (!starts_with_at(text, pos, kParamOpen)) { return false; }
-        const std::size_t key_begin = pos + kParamOpen.size();
-        const std::size_t key_end   = text.find('>', key_begin);
-        if (key_end == std::string_view::npos || key_end == key_begin) { return false; }
-        const std::string key(text.substr(key_begin, key_end - key_begin));
-        const std::size_t value_begin = key_end + 1;
+        std::string key;
+        std::size_t value_begin = 0;
+        if (!match_param_open(text, pos, repair, key, value_begin)) { return false; }
         pos = value_begin;
         for (;;) {
             pos = text.find('<', pos);
@@ -200,9 +231,12 @@ bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name
                 std::size_t after = pos + kParamClose.size();
                 skip_ws(text, after);
                 std::size_t call_end = after;
+                std::string sibling_key;
+                std::size_t sibling_value_begin = 0;
                 // Tag spellings inside code/regex strings are data unless the
                 // surrounding grammar can continue with a sibling or call end.
                 if (starts_with_at(text, after, kParamOpen) ||
+                    match_param_open(text, after, repair, sibling_key, sibling_value_begin) ||
                     consume_call_close(text, call_end)) {
                     // Keep the quoted-tag-aware extraction from upstream (fix #9), then apply
                     // our schema-aware decoder so Python-style typed scalars (True/False/None)
@@ -265,23 +299,39 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
                                                  std::size_t max_tool_name_length,
                                                  const ToolParameterEncodings& encodings) {
     std::size_t first = text.find(kToolOpen);
-    while (first != std::string::npos && !is_call_open(text, first)) {
+    while (first != std::string::npos && !is_call_open(text, first, true)) {
         first = text.find(kToolOpen, first + kToolOpen.size());
     }
     if (first == std::string::npos) { return fallback(text); }
 
     ParsedToolCallOutput out;
     out.content = rtrim_ascii(std::string_view(text).substr(0, first));
-    ParseContext context;
 
     std::size_t pos = first;
     while (pos < text.size()) {
         skip_ws(text, pos);
         if (pos >= text.size()) { break; }
         ToolCall call;
-        if (!parse_call_at(text, pos, max_tool_name_length, call, context, encodings)) {
-            return fallback(text);
+        std::size_t end = pos;
+        ParseContext strict_context;
+        bool parsed = parse_call_at(text, end, max_tool_name_length, call, strict_context, encodings,
+                                    0, false);
+        if (!parsed) {
+            ParseContext repair_context;
+            end    = pos;
+            parsed = parse_call_at(text, end, max_tool_name_length, call, repair_context, encodings,
+                                   0, true);
         }
+        if (!parsed) {
+            // 后续调用块残缺时不能把整条回复退回纯文本——那会让已经解析出的
+            // tool_calls 一起消失，客户端只看到 stop，agent 循环提前收尾。
+            // 调用之后的普通文字仍按原语义整体回退为文本。
+            const bool at_call_marker =
+                starts_with_at(text, pos, kToolOpen);
+            if (!at_call_marker || out.tool_calls.empty()) { return fallback(text); }
+            break;
+        }
+        pos     = end;
         call.id = new_tool_call_id();
         out.tool_calls.push_back(std::move(call));
     }

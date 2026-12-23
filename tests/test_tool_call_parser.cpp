@@ -236,7 +236,6 @@ int test_malformed_and_ordinary_streams() {
         "<tool_call><function=broken><parameter=x>missing close</function></tool_call>",
         "<tool_call><function=broken><parameter=>value</parameter></function></tool_call>",
         "<tool_call><function=ok></function></tool_call>\ntrailing text",
-        "<tool_call><function=ok></function></tool_call>\n<tool_call><function=broken>",
     };
     int failures = 0;
     for (const auto& raw : values) {
@@ -321,6 +320,63 @@ int test_schema_typed_scalars() {
     return failures;
 }
 
+// 真实退化（会话 session-bdfed2c6，2026-12-23 22:27）：并行第二个调用丢了
+// "<function" / "<parameter=" 前缀。旧解析整条回退纯文本 → DSH 只看到 stop。
+int test_repairs_damaged_parallel_call() {
+    const std::string text =
+        "我先上 0.8 看两边的数据源和今天的实际输出，定位分歧点。"
+        "<tool_call>\n"
+        "<function=bash>\n"
+        "<parameter=command>\nls -la\n</parameter>\n"
+        "<parameter=description>\n查看日志目录\n</parameter>\n"
+        "</function>\n"
+        "</tool_call><tool_call>=bash>\n"
+        "<command>\ngrep -rn '修复' live_commentary.py | head -20\n</parameter>\n"
+        "<parameter=description>\n查找情绪档位定义\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>";
+    const ninfer::serve::ParsedToolCallOutput parsed =
+        ninfer::serve::parse_qwen_tool_call_output(text, 64);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "damaged parallel call parsed as tool response");
+    failures += check(parsed.content == "我先上 0.8 看两边的数据源和今天的实际输出，定位分歧点。",
+                      "damaged parallel call keeps prose prefix");
+    if (parsed.tool_calls.size() != 2) {
+        return failures + fail("damaged parallel call: expected two calls");
+    }
+    failures += check(parsed.tool_calls[0].name == "bash", "damaged parallel call first name");
+    failures += check(parsed.tool_calls[1].name == "bash", "damaged parallel call repaired name");
+    const Json first = Json::parse(parsed.tool_calls[0].arguments_json);
+    const Json second = Json::parse(parsed.tool_calls[1].arguments_json);
+    failures += check(first.at("command") == "ls -la", "damaged parallel call first command");
+    failures += check(second.at("command") == "grep -rn '修复' live_commentary.py | head -20",
+                      "damaged parallel call repaired command");
+    failures += check(second.at("description") == "查找情绪档位定义",
+                      "damaged parallel call repaired description");
+    return failures;
+}
+
+// 损坏到无法修复的后续块：保留前面已解析出的调用，不整体回退。
+int test_salvages_prefix_before_unparseable_call() {
+    const std::string text =
+        "先看日志。"
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n"
+        "</function>\n</tool_call>\n"
+        "<tool_call>\n<function=bash>\n<parameter=command>\nunclosed";
+    const ninfer::serve::ParsedToolCallOutput parsed =
+        ninfer::serve::parse_qwen_tool_call_output(text, 64);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "salvage keeps tool response");
+    failures += check(parsed.content == "先看日志。", "salvage keeps prose prefix");
+    failures += check(parsed.tool_calls.size() == 1, "salvage keeps the parsed call");
+    if (!parsed.tool_calls.empty()) {
+        failures += check(parsed.tool_calls[0].name == "bash", "salvage call name");
+        const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+        failures += check(args.at("command") == "ls", "salvage call arguments");
+    }
+    return failures;
+}
+
 } // namespace
 int main() {
     int failures = 0;
@@ -336,6 +392,8 @@ int main() {
     failures += test_malformed_and_ordinary_streams();
     failures += test_unclosed_nested_calls();
     failures += test_schema_typed_scalars();
+    failures += test_repairs_damaged_parallel_call();
+    failures += test_salvages_prefix_before_unparseable_call();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }
