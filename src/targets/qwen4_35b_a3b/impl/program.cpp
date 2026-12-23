@@ -1,6 +1,7 @@
 #include "targets/qwen4_35b_a3b/impl/vision_cache.h"
 #include "targets/qwen4_35b_a3b/impl/program.h"
 #include "targets/qwen4_35b_a3b/impl/draft_selection.h"
+#include "core/digest.h"
 #include "core/layout.h"
 #include "ninfer/ops/position.h"
 #include "ninfer/ops/sampling.h"
@@ -9,10 +10,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace ninfer::targets::qwen4_35b_a3b {
 namespace {
@@ -92,6 +96,50 @@ std::size_t sampling_workspace(){
         ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(Config::vocabulary,1,7,1,1)});
 }
 Tensor matrix(const Tensor& backing,int rows,int columns){return Tensor(backing.data,backing.dtype,{rows,columns});}
+std::string vision_cache_directory(){
+    const auto* value=std::getenv("NINFER_QWEN4_VISION_CACHE_DIR");
+    return value?std::string(value):std::string{};
+}
+std::size_t vision_cache_mib(const char* name,std::size_t fallback_mib){
+    const auto* value=std::getenv(name);
+    if(!value || !*value)return fallback_mib*1024*1024;
+    char* end=nullptr;
+    const auto parsed=std::strtoull(value,&end,10);
+    if(!end || *end!='\0' || parsed>1048576ULL)return fallback_mib*1024*1024;
+    return static_cast<std::size_t>(parsed)*1024*1024;
+}
+// Stable identity of the CPU vision tower across restarts, changing whenever
+// the decoded tower weights change. Only edge samples are hashed so startup
+// keeps its latency.
+std::array<std::uint8_t,32> host_vision_fingerprint(const HostVisionWeights& weights){
+    std::vector<std::uint8_t> bytes;
+    const auto append=[&](const void* data,std::size_t size){
+        const auto* begin=static_cast<const std::uint8_t*>(data);
+        bytes.insert(bytes.end(),begin,begin+size);
+    };
+    constexpr std::string_view tag="qwen4-host-vision-embeddings-v1";
+    append(tag.data(),tag.size());
+    const auto matrix=[&](const ops::HostLinearWeight& weight,std::size_t edge){
+        const std::uint32_t dims[2]={static_cast<std::uint32_t>(weight.rows),
+                                     static_cast<std::uint32_t>(weight.columns)};
+        append(dims,sizeof(dims));
+        const auto count=weight.values.size();
+        const auto take=std::min(count,edge);
+        append(weight.values.data(),take*sizeof(float));
+        if(count>take)append(weight.values.data()+(count-take),take*sizeof(float));
+    };
+    using V=VisionConfig;
+    matrix(weights.patch_embedding,128);
+    for(const std::size_t index:{std::size_t{0},std::size_t{V::layers/2},std::size_t{V::layers-1}}){
+        matrix(weights.blocks[index].qkv,64);
+        matrix(weights.blocks[index].projection,64);
+        matrix(weights.blocks[index].fc1,64);
+        matrix(weights.blocks[index].fc2,64);
+    }
+    matrix(weights.merger_fc1,64);
+    matrix(weights.merger_fc2,128);
+    return sha256(bytes);
+}
 }
 bool requests_mtp_batch(const EngineOptions& options)noexcept{
     return options.tp==4 && options.max_concurrency==8 && options.prefill_chunk>=128 &&
@@ -120,6 +168,12 @@ public:
              options.speculative.backend==SpeculativeBackend::DFlash,shared?&shared->decoder:nullptr,options.qwen4_df2_row_prefill,options.qwen4_df2_long_context,requests_mtp_batch(options)),weight_bytes(weight_bytes),
          layout(decoder.memory_layout()),host_vision(std::move(host_weights)),
          selection(options.speculative.selection_policy,options.speculative.selection_interval,options.max_concurrency==1){
+        if(host_vision){
+            const auto ram_bytes=vision_cache_mib("NINFER_QWEN4_VISION_CACHE_MIB",128);
+            const auto disk_bytes=vision_cache_mib("NINFER_QWEN4_VISION_CACHE_DISK_MIB",4096);
+            cpu_images.configure(ram_bytes,vision_cache_directory(),
+                                 host_vision_fingerprint(*host_vision),disk_bytes);
+        }
         CUDA_CHECK(cudaSetDevice(execution.primary().device));
         WorkspaceLayoutBuilder builder;(void)allocate_sampling(builder);
         sampling=std::make_unique<DeviceArena>(builder.peak_bytes());b=allocate_sampling(*sampling);
