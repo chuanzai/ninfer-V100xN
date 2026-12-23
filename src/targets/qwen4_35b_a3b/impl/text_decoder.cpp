@@ -1894,7 +1894,12 @@ public:
             }else{
                 auto selected=matrix(b.selected,2051,count);
                 ops::positive_multihead_scores(query,keys,scores,stream);
-                if(ram_kv_.gpu_tokens)
+                // A full-GPU KV pool materializes every logical page, so its
+                // paged block table is a valid residency map. Route it through
+                // the batched resident selector instead of the per-token CUB
+                // fallback, which makes long full-GPU prefill an order of
+                // magnitude slower.
+                if(rank.kv[layer].block_table.data)
                     ops::causal_group_topk(scores,pos,rank.kv[layer].block_table,selected,*rank.workspace,stream);
                 else ops::causal_group_topk(scores,pos,selected,*rank.workspace,stream);
                 ops::gqa_attention_selected(qpart,pos,selected,.0625F,rank.kv[layer],*rank.workspace,out,stream);
