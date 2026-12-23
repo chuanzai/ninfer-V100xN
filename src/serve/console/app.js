@@ -359,7 +359,9 @@
     const totals = ov.totals || {};
     const live = ov.live || {};
     const last = ov.requests?.[0] || {};
-    const per = (fn) => gpus.map((g) => `GPU ${g.index} ${fn(g)}`).join(" · ");
+    // 手机上指标卡只占两列，多卡场景把 "GPU 0" 缩成 "G0"，避免说明文字折成三行。
+    const narrow = window.matchMedia("(max-width: 700px)").matches;
+    const per = (fn) => gpus.map((g) => `${narrow ? "G" : "GPU "}${g.index} ${fn(g)}`).join(" · ");
     const readTokens = Math.max(0, (totals.prompt_tokens || 0) - (totals.reused || 0));
     const avgDecode = totals.decode_ms > 0 && totals.output_tokens > 0
       ? totals.output_tokens / (totals.decode_ms / 1000) : null;
@@ -416,10 +418,15 @@
     const gen = ov.machine?.gpu_pcie_gen_max || ov.machine?.gpu_pcie_gen;
     const width = ov.machine?.gpu_pcie_width;
     const rx = ov.machine?.gpu_pcie_rx_mb, tx = ov.machine?.gpu_pcie_tx_mb;
-    const bw = (rx || tx) ? ` · 读 ${fmtNum(rx || 0, 1)} / 写 ${fmtNum(tx || 0, 1)} MB/s` : "";
+    const bw = (rx || tx) ? `读 ${fmtNum(rx || 0, 1)} / 写 ${fmtNum(tx || 0, 1)} MB/s` : "";
+    const pcieSub = [
+      gpus.length > 1 && !narrow
+        ? per((g) => `Gen${g.pcie_gen_max || g.pcie_gen || "—"} x${g.pcie_width || "—"}`) : "",
+      bw,
+    ].filter(Boolean).join(" · ");
     setMetric("pcie", gen ? `Gen${gen}` : null,
       width ? `x${width}` : "",
-      `${gpus.length > 1 ? per((g) => `Gen${g.pcie_gen_max || g.pcie_gen || "—"} x${g.pcie_width || "—"}`) : ""}${bw}`,
+      pcieSub,
       "info");
     sparkline("sp-pcie", hist.pcie_rx_mb || []);
     const cpu = lastNonZero(hist.cpu_pct) || ov.machine?.cpu_pct;
@@ -513,11 +520,15 @@
       const ttft = r.ttft_ms != null && r.ttft_ms > 0 ? `${fmtNum(r.ttft_ms, 0)} ms` : "—";
       const duration = r.total_s != null ? `${fmtNum(r.total_s, 1)} s` : "—";
       return `<tr>
-        <td>${esc(time)}</td>
-        <td><span class="tag ${r.finish ? "ok" : ""}">${esc(finishName(r.finish))}</span></td>
-        <td class="num">${fmtNum(r.prompt_tokens || 0)}</td><td class="num">${fmtNum(r.reused_tokens || 0)}</td>
-        <td class="num">${fmtNum(r.output_tokens || 0)}</td><td class="num">${esc(prefill)}</td><td class="num">${esc(decode)}</td>
-        <td class="num">${esc(ttft)}</td><td class="num">${esc(duration)}</td>
+        <td data-label="时间">${esc(time)}</td>
+        <td data-label="状态"><span class="tag ${r.finish ? "ok" : ""}">${esc(finishName(r.finish))}</span></td>
+        <td data-label="提示词" class="num">${fmtNum(r.prompt_tokens || 0)}</td>
+        <td data-label="复用" class="num">${fmtNum(r.reused_tokens || 0)}</td>
+        <td data-label="输出" class="num">${fmtNum(r.output_tokens || 0)}</td>
+        <td data-label="预填充 t/s" class="num">${esc(prefill)}</td>
+        <td data-label="解码 t/s" class="num">${esc(decode)}</td>
+        <td data-label="首字延迟" class="num">${esc(ttft)}</td>
+        <td data-label="耗时" class="num">${esc(duration)}</td>
       </tr>`;
     }).join("");
     $("requestRows").innerHTML = rows || '<tr><td colspan="9" class="hint">日志中暂无已完成的请求</td></tr>';
@@ -614,7 +625,10 @@
     $("statusText").textContent = text;
 
     $("unloadBtn").disabled = !ov.upstream_ok;
-    $("unloadLabel").textContent = offloaded || liveState === "unloaded" ? "加载模型" : "卸载模型";
+    const unloadText = offloaded || liveState === "unloaded" ? "加载模型" : "卸载模型";
+    $("unloadLabel").textContent = unloadText;
+    $("unloadBtn").title = unloadText;
+    $("unloadBtn").setAttribute("aria-label", unloadText);
   }
 
   function renderContext(ov) {
@@ -758,6 +772,13 @@
     return ["chat", "monitor", "about"].includes(value) ? value : "chat";
   }
 
+  const NARROW = window.matchMedia("(max-width: 1100px)");
+
+  // 窄屏的会话列表 / 生成设置以抽屉呈现，切换视图或点击遮罩时收起。
+  function closeDrawers() {
+    document.body.classList.remove("settings-open", "sidebar-open");
+  }
+
   function switchView(view, updateHash = true) {
     // 与 Strata 一致：视图写进 URL 的 hash，刷新或分享链接都停在同一个标签页。
     if (updateHash && location.hash !== "#" + view) {
@@ -765,6 +786,8 @@
       return; // hashchange 事件会再进来，保证前进/后退也能切换
     }
     state.view = view;
+    document.body.dataset.view = view;
+    closeDrawers();
     for (const name of ["chat", "monitor", "about"]) {
       const node = $("view-" + name);
       if (node) node.hidden = name !== view;
@@ -836,7 +859,21 @@
       renderMessages();
     });
     $("closeSettingsBtn").addEventListener("click", () => {
+      if (NARROW.matches) { closeDrawers(); return; }
       $("settings").style.display = "none";
+    });
+    $("settingsBtn").addEventListener("click", () => {
+      $("settings").style.display = "";
+      document.body.classList.remove("sidebar-open");
+      document.body.classList.toggle("settings-open");
+    });
+    $("sidebarBtn").addEventListener("click", () => {
+      document.body.classList.remove("settings-open");
+      document.body.classList.toggle("sidebar-open");
+    });
+    $("drawerBackdrop").addEventListener("click", closeDrawers);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeDrawers();
     });
 
     const fields = [
