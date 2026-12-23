@@ -115,11 +115,11 @@ std::string new_tool_call_id() {
 }
 
 constexpr std::string_view kToolOpen      = "<tool_call>";
-constexpr std::string_view kToolClose     = "</tool_call>";
+constexpr std::string_view kToolClose     = "</tool_call";
 constexpr std::string_view kFunctionOpen  = "<function=";
-constexpr std::string_view kFunctionClose = "</function>";
+constexpr std::string_view kFunctionClose = "</function";
 constexpr std::string_view kParamOpen     = "<parameter=";
-constexpr std::string_view kParamClose    = "</parameter>";
+constexpr std::string_view kParamClose    = "</parameter";
 
 // Qwen4 偶尔在并行的第二个调用块里丢掉 "<function" / "<parameter" 前缀：
 //   <tool_call>=bash>
@@ -164,13 +164,26 @@ bool match_param_open(std::string_view text, std::size_t pos, bool repair, std::
     return true;
 }
 
+// 关闭标签偶尔丢 '>'（Qwen4 实际退化：`</parameter</function>`）。只有紧跟
+// 下一个标签、空白或文本结尾时才接受缺 '>' 的拼写。
+std::size_t tag_close_end(std::string_view text, std::size_t pos, std::string_view base) {
+    if (!starts_with_at(text, pos, base)) { return 0; }
+    std::size_t after = pos + base.size();
+    if (after < text.size() && text[after] == '>') { return after + 1; }
+    if (after == text.size() || text[after] == '<' ||
+        std::isspace(static_cast<unsigned char>(text[after])) != 0) {
+        return after;
+    }
+    return 0;
+}
+
 bool consume_call_close(std::string_view text, std::size_t& pos) {
-    std::size_t after = pos;
-    if (!starts_with_at(text, after, kFunctionClose)) { return false; }
-    after += kFunctionClose.size();
+    std::size_t after = tag_close_end(text, pos, kFunctionClose);
+    if (after == 0) { return false; }
     skip_ws(text, after);
-    if (!starts_with_at(text, after, kToolClose)) { return false; }
-    pos = after + kToolClose.size();
+    after = tag_close_end(text, after, kToolClose);
+    if (after == 0) { return false; }
+    pos = after;
     return true;
 }
 
@@ -227,8 +240,9 @@ bool parse_call_at(std::string_view text, std::size_t& pos, std::size_t max_name
                     continue;
                 }
             }
-            if (starts_with_at(text, pos, kParamClose)) {
-                std::size_t after = pos + kParamClose.size();
+            const std::size_t param_close = tag_close_end(text, pos, kParamClose);
+            if (param_close != 0) {
+                std::size_t after = param_close;
                 skip_ws(text, after);
                 std::size_t call_end = after;
                 std::string sibling_key;

@@ -377,6 +377,39 @@ int test_salvages_prefix_before_unparseable_call() {
     return failures;
 }
 
+// 真实退化（同一会话 turn 5 step 3，2026-12-23 23:2x）：单个调用末尾关闭标签
+// 丢 '>'：`</parameter</function>`。此前整条回退纯文本，DSH 只看到 stop。
+int test_repairs_missing_gt_on_closing_tag() {
+    const std::string text =
+        "现在推送两个仓库。"
+        "<tool_call>\n"
+        "<function=bash>\n"
+        "<parameter=command>\n"
+        "git push 2>&1 | tail -4\n"
+        "</parameter>\n"
+        "<parameter=description>\n"
+        "推送仓库\n"
+        "</parameter>\n"
+        "<parameter=timeoutMs>\n"
+        "120000\n"
+        "</parameter</function>\n"
+        "</tool_call>";
+    const ninfer::serve::ParsedToolCallOutput parsed =
+        ninfer::serve::parse_qwen_tool_call_output(text, 64);
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response, "missing '>' parsed as tool response");
+    failures += check(parsed.content == "现在推送两个仓库。", "missing '>' keeps prose prefix");
+    if (parsed.tool_calls.size() != 1) {
+        return failures + fail("missing '>': expected one call");
+    }
+    failures += check(parsed.tool_calls[0].name == "bash", "missing '>' call name");
+    const Json args = Json::parse(parsed.tool_calls[0].arguments_json);
+    failures += check(args.at("command") == "git push 2>&1 | tail -4", "missing '>' command");
+    failures += check(args.at("description") == "推送仓库", "missing '>' description");
+    failures += check(args.at("timeoutMs") == 120000, "missing '>' timeoutMs");
+    return failures;
+}
+
 } // namespace
 int main() {
     int failures = 0;
@@ -394,6 +427,7 @@ int main() {
     failures += test_schema_typed_scalars();
     failures += test_repairs_damaged_parallel_call();
     failures += test_salvages_prefix_before_unparseable_call();
+    failures += test_repairs_missing_gt_on_closing_tag();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }
