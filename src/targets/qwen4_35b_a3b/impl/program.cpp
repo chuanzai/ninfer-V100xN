@@ -21,7 +21,10 @@
 namespace ninfer::targets::qwen4_35b_a3b {
 namespace {
 using Clock=std::chrono::steady_clock;
-constexpr std::size_t prefix_state_budget=2ULL*1024*1024*1024;
+// Host budget for prefix checkpoint images (GDN state + logits + draft ring).
+// Each lane keeps up to budget/(image+draft) checkpoints, so with two lanes
+// the worst-case total is twice this value.
+constexpr std::size_t prefix_state_budget=4ULL*1024*1024*1024;
 struct PrefixCheckpoint {
     std::size_t frontier=0;
     TokenId next=-1;
