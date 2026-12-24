@@ -529,7 +529,7 @@
       return `<tr class="is-live" title="请求 #${esc(r.id)} 进行中${esc(limit)}">
         <td data-label="时间">${esc(time)}</td>
         <td data-label="状态"><span class="tag run">进行中</span></td>
-        <td data-label="通道"><span class="hint">—</span></td>
+        <td data-label="通道">${r.lane ? `<span class="lane-tag">L${esc(r.lane)}</span>` : '<span class="hint" title="已提交，尚未分配到通道">排队</span>'}</td>
         <td data-label="提示词" class="num">—</td>
         <td data-label="复用" class="num">—</td>
         <td data-label="输出" class="num">—</td>

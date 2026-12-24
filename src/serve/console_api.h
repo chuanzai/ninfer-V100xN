@@ -43,8 +43,11 @@ struct ConsoleEngineStats {
         std::uint32_t prompt_tokens    = 0;
         std::uint32_t generated_tokens = 0;
         std::uint32_t retained_tokens  = 0;
+        std::uint64_t request_id       = 0; // executor request id (not HTTP request_id)
     };
     std::vector<LaneStats> lanes;
+    // Maps executor request id -> HTTP request_id from the JSONL log for in-flight requests.
+    std::map<std::uint64_t, std::uint64_t> engine_to_http_requests;
 };
 
 class ConsoleApi {

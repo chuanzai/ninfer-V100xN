@@ -140,6 +140,7 @@ public:
     public:
         virtual ~Concept() = default;
         virtual GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) = 0;
+        virtual std::uint64_t engine_request_id() const noexcept = 0;
     };
 
     template <class Submission>
@@ -150,6 +151,10 @@ public:
 
         GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) override {
             return submission_.wait(sink, cancellation);
+        }
+
+        std::uint64_t engine_request_id() const noexcept override {
+            return submission_.engine_request_id();
         }
 
     private:
@@ -171,6 +176,10 @@ public:
         return sampling_;
     }
 
+    [[nodiscard]] std::uint64_t engine_request_id() const noexcept {
+        return state_->engine_request_id();
+    }
+
 private:
     std::unique_ptr<Concept> state_;
     ResolvedSamplingParameters sampling_;
@@ -188,6 +197,10 @@ GenerationHandle::operator bool() const noexcept { return impl_ != nullptr; }
 const ResolvedSamplingParameters& GenerationHandle::resolved_sampling() const noexcept {
     static const ResolvedSamplingParameters empty;
     return impl_ != nullptr ? impl_->resolved_sampling() : empty;
+}
+
+std::uint64_t GenerationHandle::engine_request_id() const noexcept {
+    return impl_ != nullptr ? impl_->engine_request_id() : 0;
 }
 
 GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView& cancellation) {
@@ -411,6 +424,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                 if (cancellation.requested()) { result.finish_reason = FinishReason::Cancelled; }
                 return std::move(result);
             }
+            std::uint64_t engine_request_id() const noexcept { return 0; }
         } immediate;
 
         immediate.result.prompt                  = prompt_summary;

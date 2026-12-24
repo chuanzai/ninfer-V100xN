@@ -289,7 +289,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     const std::int64_t created = unix_time_now();
     const RequestLogContext log_context =
         make_request_log_context(req_id, "openai_responses", request.generation, prepared);
-    log_request_start(log_context);
+    log_request_start(log_context, prepared.generation.engine_request_id());
 
     if (!request.stream) {
         try {

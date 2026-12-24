@@ -63,6 +63,8 @@ public:
 
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept;
+    // Executor-assigned request id for correlating with LaneRuntimeStats::request_id (0 if none).
+    [[nodiscard]] std::uint64_t engine_request_id() const noexcept;
 
     GenerationResult wait(OutputSink* sink = nullptr, const CancellationView& cancellation = {});
 
@@ -88,6 +90,7 @@ struct LaneRuntimeStats {
     std::uint32_t prompt_tokens     = 0; // prompt tokens of the in-flight request
     std::uint32_t generated_tokens  = 0; // committed decode tokens so far on this slot
     std::uint32_t retained_tokens   = 0; // reusable prefix held on an idle lane
+    std::uint64_t request_id        = 0; // executor request id occupying the slot (0 when idle)
 };
 
 class Engine {

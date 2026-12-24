@@ -107,6 +107,8 @@ public:
         Submission(const Submission&)            = delete;
         Submission& operator=(const Submission&) = delete;
 
+        [[nodiscard]] std::uint64_t engine_request_id() const noexcept;
+
         GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) {
             if (owner_ == nullptr || request_ == nullptr) {
                 throw std::logic_error("concurrent submission is empty");
@@ -320,6 +322,7 @@ private:
             ls.decode_ready     = slots_[lane]->decode_ready;
             ls.prompt_tokens    = slots_[lane]->prompt_summary.prompt_tokens;
             ls.generated_tokens = static_cast<std::uint32_t>(slots_[lane]->generated.size());
+            ls.request_id       = slots_[lane]->id;
             // Live slot context replaces the retained prefix accounting while occupied.
             ls.retained_tokens  = 0;
         }
@@ -1535,5 +1538,10 @@ private:
     bool failed_   = false;
     std::thread worker_;
 };
+
+template <class Instance>
+std::uint64_t ConcurrentExecutor<Instance>::Submission::engine_request_id() const noexcept {
+    return request_ != nullptr ? request_->id : 0;
+}
 
 } // namespace ninfer::runtime

@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,7 +63,7 @@ private:
 
     // The process-wide console logger serializes lines from request and reporter threads.
     void log_line(const std::string& line);
-    void log_request_start(const RequestLogContext& context);
+    void log_request_start(const RequestLogContext& context, std::uint64_t engine_request_id = 0);
     void log_request_rejected(const RequestRejectionLogContext& context);
     void log_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
     void log_request_error(const RequestLogContext& context, const std::string& message);
@@ -79,6 +80,8 @@ private:
     ConsoleApi console_api_;
     httplib::Server server_;
     std::atomic<std::uint64_t> request_seq_{0};
+    mutable std::mutex engine_req_mutex_;
+    std::map<std::uint64_t, std::uint64_t> engine_to_http_req_; // engine request id -> log request_id
     std::mutex stats_mutex_;
     std::condition_variable stats_cv_;
     std::thread stats_thread_;

@@ -152,7 +152,30 @@ void HttpServer::log_line(const std::string& line) {
     write_console_log(ConsoleLogLevel::Info, line);
 }
 
-void HttpServer::log_request_start(const RequestLogContext& context) {
+namespace {
+void erase_engine_request_mapping(std::map<std::uint64_t, std::uint64_t>& mapping,
+                                  std::uint64_t http_request_id) {
+    for (auto it = mapping.begin(); it != mapping.end();) {
+        if (it->second == http_request_id) {
+            it = mapping.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+} // namespace
+
+void HttpServer::log_request_start(const RequestLogContext& context,
+                                   std::uint64_t engine_request_id) {
+    {
+        std::lock_guard lock(engine_req_mutex_);
+        if (engine_request_id != 0) {
+            engine_to_http_req_[engine_request_id] = context.id;
+            while (engine_to_http_req_.size() > 512) {
+                engine_to_http_req_.erase(engine_to_http_req_.begin());
+            }
+        }
+    }
     log_line(format_request_start(context));
     request_jsonl_.write_request_start(context);
 }
@@ -166,11 +189,15 @@ void HttpServer::log_request_done(const RequestLogContext& context,
                                   const GenerationOutcome& outcome) {
     log_line(format_request_done(context, outcome));
     request_jsonl_.write_request_done(context, outcome);
+    std::lock_guard lock(engine_req_mutex_);
+    erase_engine_request_mapping(engine_to_http_req_, context.id);
 }
 
 void HttpServer::log_request_error(const RequestLogContext& context, const std::string& message) {
     log_line(format_request_error(context, message));
     request_jsonl_.write_request_error(context, message);
+    std::lock_guard lock(engine_req_mutex_);
+    erase_engine_request_mapping(engine_to_http_req_, context.id);
 }
 
 void HttpServer::log_throughput(const ThroughputReport& report) {
@@ -473,7 +500,12 @@ ConsoleEngineStats HttpServer::console_engine_stats() const {
         ls.prompt_tokens     = lane.prompt_tokens;
         ls.generated_tokens  = lane.generated_tokens;
         ls.retained_tokens   = lane.retained_tokens;
+        ls.request_id        = lane.request_id;
         snapshot.lanes.push_back(ls);
+    }
+    {
+        std::lock_guard lock(engine_req_mutex_);
+        snapshot.engine_to_http_requests = engine_to_http_req_;
     }
     return snapshot;
 }
@@ -589,7 +621,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     const RequestLogContext log_context =
         make_request_log_context(req_id, "openai_chat_completions", request, prepared);
-    log_request_start(log_context);
+    log_request_start(log_context, prepared.generation.engine_request_id());
 
     if (!request.stream) {
         try {
@@ -806,7 +838,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     const RequestLogContext log_context =
         make_request_log_context(req_id, "anthropic_messages", request, prepared);
-    log_request_start(log_context);
+    log_request_start(log_context, prepared.generation.engine_request_id());
 
     if (!request.stream) {
         try {

@@ -604,12 +604,28 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
     if (rate_decode < 0.0 && tp_fresh) { rate_decode = last_tp_decode_; }
     if (rate_prefill < 0.0 && tp_fresh) { rate_prefill = last_tp_prefill_; }
 
+    // Exact HTTP request_id -> 1-based lane number from live slot snapshots. Requests still
+    // waiting in the engine FIFO are not in any slot yet and keep lane 0 (shown as queued).
+    std::map<std::int64_t, int> lane_by_http_id;
+    for (std::size_t i = 0; i < engine.lanes.size(); ++i) {
+        const auto& el = engine.lanes[i];
+        if (!el.occupied || el.request_id == 0) { continue; }
+        const auto map_it = engine.engine_to_http_requests.find(el.request_id);
+        if (map_it != engine.engine_to_http_requests.end()) {
+            lane_by_http_id[static_cast<std::int64_t>(map_it->second)] = static_cast<int>(i) + 1;
+        }
+    }
+
     nlohmann::json active_requests = nlohmann::json::array();
     for (auto it = in_flight_.begin(); it != in_flight_.end();) {
         if (now - it->second.at > 7200.0) { it = in_flight_.erase(it); continue; }
         const auto& inf = it->second;
+        int req_lane = 0;
+        if (const auto lane_it = lane_by_http_id.find(it->first); lane_it != lane_by_http_id.end()) {
+            req_lane = lane_it->second;
+        }
         active_requests.push_back({
-            {"id", std::to_string(it->first)}, {"at", inf.at},
+            {"id", std::to_string(it->first)}, {"lane", req_lane}, {"at", inf.at},
             {"elapsed_s", std::max(0.0, now - inf.at)},
             {"protocol", inf.protocol}, {"stream", inf.stream},
             {"max_output_tokens", inf.max_output_tokens}, {"media_items", inf.media_items},
