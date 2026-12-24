@@ -88,8 +88,19 @@ endif()
 # whatever the checkout happens to contain now. Resolve it at configure time
 # and bake it into ninfer_serve. A git-less source tree (release tarball)
 # degrades to "unknown" instead of failing the build.
-find_package(Git QUIET)
-if(GIT_FOUND)
+# rsync-based deploys sync the source tree without .git; a two-line stamp file
+# (version, short commit) written by the deploying host then supplies identity.
+set(NINFER_BUILD_STAMP_FILE "${PROJECT_SOURCE_DIR}/.build-stamp")
+if(EXISTS "${NINFER_BUILD_STAMP_FILE}")
+  file(STRINGS "${NINFER_BUILD_STAMP_FILE}" NINFER_BUILD_STAMP_LINES)
+  list(LENGTH NINFER_BUILD_STAMP_LINES _stamp_count)
+  if(_stamp_count GREATER 0)
+    list(GET NINFER_BUILD_STAMP_LINES 0 NINFER_BUILD_VERSION)
+  endif()
+  if(_stamp_count GREATER 1)
+    list(GET NINFER_BUILD_STAMP_LINES 1 NINFER_BUILD_COMMIT)
+  endif()
+elseif(GIT_FOUND)
   execute_process(
     COMMAND "${GIT_EXECUTABLE}" describe --tags --always --dirty --match "v*"
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
