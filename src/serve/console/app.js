@@ -498,7 +498,7 @@
     anthropic_messages: "Anthropic 消息",
   };
   const FINISH_NAMES = {
-    stop: "正常结束", stop_token: "正常结束", length: "达到长度上限",
+    stop: "正常结束", stop_token: "正常结束", length: "达到长度上限", output_limit: "达到输出上限",
     tool_calls: "调用工具", cancelled: "已取消", error: "出错",
   };
   const protocolName = (p) => PROTOCOL_NAMES[p] || p || "—";
