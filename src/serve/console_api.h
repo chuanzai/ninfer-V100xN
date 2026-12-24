@@ -35,6 +35,16 @@ struct ConsoleEngineStats {
     std::uint32_t prefilling_requests = 0;
     std::uint32_t decode_ready_requests = 0;
     std::uint32_t waiting_requests   = 0;
+
+    struct LaneStats {
+        bool occupied                  = false;
+        bool prefilling                = false;
+        bool decode_ready              = false;
+        std::uint32_t prompt_tokens    = 0;
+        std::uint32_t generated_tokens = 0;
+        std::uint32_t retained_tokens  = 0;
+    };
+    std::vector<LaneStats> lanes;
 };
 
 class ConsoleApi {
@@ -136,6 +146,9 @@ private:
     std::uint64_t stats_decode_tokens_  = 0;
     std::uint64_t stats_prefill_tokens_ = 0;
     bool stats_sample_valid_     = false;
+    std::array<std::uint32_t, 16> prev_lane_gen_{};
+    std::array<bool, 16> prev_lane_occ_{};
+    std::array<bool, 16> prev_lane_pref_{};
     std::deque<HostSample> history_;
     // Cumulative disk byte counters from the previous sample. Keeping them here
     // lets the disk rate average over the whole polling interval instead of a

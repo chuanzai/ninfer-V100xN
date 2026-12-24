@@ -408,6 +408,12 @@ ninfer::RuntimeStats GenerationService::runtime_stats() const {
         ? add_execution_stats(engine_->runtime_stats(), completed_stats_) : completed_stats_;
 }
 
+std::vector<ninfer::LaneRuntimeStats> GenerationService::lane_stats() const {
+    std::lock_guard lock(request_capacity_->mutex);
+    return residency_.state == "gpu" ? engine_->lane_stats()
+                                     : std::vector<ninfer::LaneRuntimeStats>{};
+}
+
 ninfer::MemorySummary GenerationService::memory_summary() const {
     std::lock_guard lock(request_capacity_->mutex);
     return residency_.state == "gpu" ? engine_->memory_summary() : ninfer::MemorySummary{};

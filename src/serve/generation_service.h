@@ -119,6 +119,7 @@ public:
     [[nodiscard]] ninfer::MemorySummary memory_summary() const;
 
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const;
+    [[nodiscard]] std::vector<ninfer::LaneRuntimeStats> lane_stats() const;
 
     [[nodiscard]] ninfer::MediaCacheSummary media_cache_summary() const;
 

@@ -63,6 +63,7 @@ public:
             admission_capacity_.main_kv_pages == 0) {
             throw std::logic_error("target admission capacity does not match the Engine");
         }
+        published_lanes_.assign(max_concurrency_, ninfer::LaneRuntimeStats{});
         // Every GPU launch of this executor is issued from worker_, so the thread must be
         // bound to the Engine's DeviceContext device. Without this the worker runs with the
         // CUDA default device (ordinal 0) current while the streams, allocations and
@@ -302,13 +303,29 @@ private:
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
         }
         snapshot.prefilling_requests = prefill_lane_.has_value() ? 1U : 0U;
+        std::vector<ninfer::LaneRuntimeStats> lanes(max_concurrency_);
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            auto& ls = lanes[lane];
+            ls.retained_tokens = instance_.program->retained_frontier_lane(lane);
             if (slots_[lane] == nullptr) { continue; }
             ++snapshot.running_requests;
             if (slots_[lane]->decode_ready) { ++snapshot.decode_ready_requests; }
+            ls.occupied         = true;
+            ls.prefilling       = prefill_lane_.has_value() && *prefill_lane_ == lane;
+            ls.decode_ready     = slots_[lane]->decode_ready;
+            ls.prompt_tokens    = slots_[lane]->prompt_summary.prompt_tokens;
+            ls.generated_tokens = static_cast<std::uint32_t>(slots_[lane]->generated.size());
+            // Live slot context replaces the retained prefix accounting while occupied.
+            ls.retained_tokens  = 0;
         }
         std::lock_guard lock(stats_mutex_);
         published_stats_ = snapshot;
+        published_lanes_ = std::move(lanes);
+    }
+
+    [[nodiscard]] std::vector<ninfer::LaneRuntimeStats> lane_stats() const {
+        std::lock_guard lock(stats_mutex_);
+        return published_lanes_;
     }
 
     GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
@@ -1512,6 +1529,7 @@ private:
     std::uint64_t next_protection_epoch_ = 1;
     RuntimeStats cumulative_stats_;
     RuntimeStats published_stats_;
+    std::vector<ninfer::LaneRuntimeStats> published_lanes_;
     bool stopping_ = false;
     bool failed_   = false;
     std::thread worker_;

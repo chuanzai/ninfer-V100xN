@@ -465,6 +465,16 @@ ConsoleEngineStats HttpServer::console_engine_stats() const {
     snapshot.prefilling_requests     = stats.prefilling_requests;
     snapshot.decode_ready_requests   = stats.decode_ready_requests;
     snapshot.waiting_requests        = stats.waiting_requests;
+    for (const auto& lane : service_->lane_stats()) {
+        ConsoleEngineStats::LaneStats ls;
+        ls.occupied          = lane.occupied;
+        ls.prefilling        = lane.prefilling;
+        ls.decode_ready      = lane.decode_ready;
+        ls.prompt_tokens     = lane.prompt_tokens;
+        ls.generated_tokens  = lane.generated_tokens;
+        ls.retained_tokens   = lane.retained_tokens;
+        snapshot.lanes.push_back(ls);
+    }
     return snapshot;
 }
 

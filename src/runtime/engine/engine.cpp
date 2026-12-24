@@ -547,6 +547,20 @@ RuntimeStats Engine::runtime_stats() const {
         impl_->executor);
 }
 
+std::vector<LaneRuntimeStats> Engine::lane_stats() const {
+    if (impl_ == nullptr) { return {}; }
+    return std::visit(
+        [](const auto& executor) -> std::vector<LaneRuntimeStats> {
+            using Executor = std::remove_cvref_t<decltype(executor)>;
+            if constexpr (std::is_same_v<Executor, std::monostate>) {
+                return {};
+            } else {
+                return executor->lane_stats();
+            }
+        },
+        impl_->executor);
+}
+
 std::vector<std::uint16_t> Engine::debug_last_round_logits_bf16() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(

@@ -721,30 +721,16 @@
       $("ctxRowRead").classList.toggle("is-now", prefillL > 0);
       $("ctxRowAnswer").classList.toggle("is-now", queued > 0);
 
-      const lanes = (ov.lanes || []).slice(0, maxConc);
-      $("laneList").hidden = false;
-      $("laneList").innerHTML = lanes.map((ln) => {
-        const ctxTok = (ln.last_prompt_tokens || 0) + (ln.last_output_tokens || 0);
-        const agoSec = ln.last_at ? Math.max(0, Date.now() / 1000 - ln.last_at) : null;
-        const agoText = agoSec == null ? "" : agoSec < 60 ? `${Math.round(agoSec)} 秒前`
-          : agoSec < 3600 ? `${Math.round(agoSec / 60)} 分钟前` : `${(agoSec / 3600).toFixed(1)} 小时前`;
-        const reuse = REUSE_PATH_NAMES[ln.reuse_path] || "已记录";
-        return `<div class="lane-item"><span class="lane-tag">L${esc(ln.index)}</span><div class="lane-meta"><b>${
-          ln.known ? `上次上下文 ${kfmt(ctxTok)} tok` : "暂无完成记录"
-        }</b><small>${ln.known ? `${esc(reuse)} · ${esc(agoText)}完成` : "完成请求后更新"}</small></div></div>`;
-      }).join("");
-
       const maxPending = ov.engine?.max_pending;
       const ramKvGb = ov.engine?.ram_kv_budget_bytes ? Math.round(ov.engine.ram_kv_budget_bytes / 1e9) : 0;
       $("ctxNote").textContent = queued > 0
         ? `排队 ${queued} 个${maxPending ? `（上限 ${maxPending}）` : ""}。同会话优先回原通道复用前缀，因此有空闲通道时也可能排队。`
-        : `圆环按 ${maxConc} 路调度槽位统计；L1/L2 为该通道最近一次完成请求的上下文规模。超出 GPU 驻留窗口的部分由 RAM-KV${ramKvGb ? `（预算 ${ramKvGb} GB）` : ""}承载。`;
+        : `圆环按 ${maxConc} 路调度槽位汇总，各路实时进度见上方通道卡。超出 GPU 驻留窗口的部分由 RAM-KV${ramKvGb ? `（预算 ${ramKvGb} GB）` : ""}承载。`;
       return;
     }
 
     $("ctxCardTitle").textContent = "上下文填充";
     $("ctxCardHint").textContent = "最近一次请求";
-    $("laneList").hidden = true;
     const ctx = c.max_tokens || 0;
     const parts = { cached: c.cached || 0, reading: c.reading || 0, answer: c.answering || 0 };
     const used = parts.cached + parts.reading + parts.answer;
@@ -828,52 +814,91 @@
       `<span class="flag"><b>${esc(s.name || "未命名")}</b> ${esc(s.status || "")}</span>`).join("");
   }
 
-  function renderMonitor(ov) {
+  function renderLaneGrid(ov) {
     const live = ov.live || {};
-    const mode = live.state || $("statusPill").dataset.state || "idle";
-    const maxConc = live.max_concurrency || ov.engine?.max_concurrency || 1;
-    const activeL  = live.active_lanes ?? live.running ?? 0;
-    const prefillL = live.prefill_lanes ?? Math.min(activeL, live.prefilling || 0);
-    const decodeL  = live.decode_lanes ?? Math.max(0, activeL - prefillL);
-    const queued   = live.queued || 0;
-    const stateText = {
-      idle: "等待请求", unloaded: "模型已卸载", reading: "正在读取提示词",
-      generating: "正在生成回答", queued: "请求排队中", error: "服务不可达",
-    };
-    const active = new Set([mode]);
-    if (queued > 0) active.add("queued");
-    if (prefillL > 0 && mode !== "reading") active.add("reading");
-    if (maxConc > 1 && decodeL >= 2) active.add("parallel");
-    const parallelBadge = document.querySelector('#stateBadges .badge[data-s="parallel"]');
-    if (parallelBadge) parallelBadge.textContent = maxConc === 2 ? "双路并行" : `${maxConc} 路并行`;
-    document.querySelectorAll("#stateBadges .badge").forEach((b) =>
-      b.classList.toggle("on", active.has(b.dataset.s)));
+    const maxConc = live.max_concurrency || ov.engine?.max_concurrency || ov.health?.max_concurrency || 1;
+    const maxCtx = ov.engine?.max_context || ov.health?.max_context || 0;
+    const lanes = ov.lanes || [];
+    const grid = $("laneGrid");
+    grid.classList.toggle("cols-1", maxConc === 1);
 
-    let label = stateText[mode] || "—";
-    if (mode !== "unloaded" && mode !== "error" && ov.upstream_ok !== false) {
-      if (activeL === 0) label = queued > 0 ? "请求排队中" : "空闲 · 等待请求";
-      else if (maxConc > 1) {
-        if (decodeL >= 2) label = queued > 0 ? "双路满载 · 有排队" : "双路并行生成中";
-        else if (decodeL === 1 && prefillL > 0) label = queued > 0 ? "生成+预填 · 有排队" : "生成与预填并行";
-        else if (decodeL >= 1) label = queued > 0 ? "单路生成 · 有排队" : `单路生成中（${activeL}/${maxConc}）`;
-        else label = queued > 0 ? "正在预填充 · 有排队" : "正在预填充提示词";
-      } else if (queued > 0) label = `${label} · 有排队`;
+    const cards = [];
+    for (let i = 0; i < maxConc; ++i) {
+      const ln = lanes[i] || {};
+      const occupied = ln.occupied === true;
+      const prefilling = occupied && ln.prefilling === true;
+      const st = !occupied ? "idle" : prefilling ? "prefilling" : "generating";
+      const stName = !occupied ? "空闲" : prefilling ? "预填充中" : "生成中";
+      const promptTok = ln.prompt_tokens || 0;
+      const genTok = ln.generated_tokens || 0;
+      const ctxTok = promptTok + genTok;
+      const retained = ln.retained_tokens || 0;
+      let valueHtml, subText, barPct, barClass, barLeft, barRight, footLeft, footRight;
+
+      if (prefilling) {
+        valueHtml = `<span class="is-prefill is-text">正在预填充提示词</span>`;
+        subText = promptTok ? `提示 ${kfmt(promptTok)} tok` : "提示词载入中";
+        barPct = maxCtx ? Math.min(100, promptTok / maxCtx * 100) : 0;
+        barClass = "is-prefill";
+        barLeft = "提示上下文规模";
+        barRight = maxCtx ? `${kfmt(promptTok)} / ${kfmt(maxCtx)}` : kfmt(promptTok);
+        footLeft = "预填充分片推进中，完成后进入解码";
+        footRight = ov.engine?.kv ? `KV ${esc(ov.engine.kv)}` : "";
+      } else if (occupied) {
+        const ts = ln.tok_s;
+        valueHtml = ts != null ? `${fmtNum(ts, 1)}<small>tok/s</small>` : `<span class="is-text">生成中</span>`;
+        subText = ts != null ? "本路实时解码速度" : "速度采样中…";
+        barPct = maxCtx ? Math.min(100, ctxTok / maxCtx * 100) : 0;
+        barClass = "";
+        barLeft = "本路上下文";
+        barRight = maxCtx ? `${kfmt(ctxTok)} / ${kfmt(maxCtx)}` : kfmt(ctxTok);
+        footLeft = `提示 ${kfmt(promptTok)} · 已输出 ${fmtNum(genTok)} tok`;
+        footRight = ln.decode_ready ? "解码循环中" : "";
+      } else {
+        valueHtml = `<span class="is-idle is-text">空闲</span>`;
+        subText = retained > 0 ? "驻留前缀可被后续请求复用" : "当前无保留前缀";
+        barPct = maxCtx && retained > 0 ? Math.min(100, retained / maxCtx * 100) : 0;
+        barClass = "is-retained";
+        barLeft = "通道保留前缀";
+        barRight = retained > 0 ? `${kfmt(retained)} tok` : "—";
+        if (ln.known && ln.last_at) {
+          const agoSec = Math.max(0, Date.now() / 1000 - ln.last_at);
+          const agoText = agoSec < 60 ? `${Math.round(agoSec)} 秒前`
+            : agoSec < 3600 ? `${Math.round(agoSec / 60)} 分钟前` : `${(agoSec / 3600).toFixed(1)} 小时前`;
+          const reuse = REUSE_PATH_NAMES[ln.reuse_path] || "";
+          footLeft = `上次上下文 ${kfmt((ln.last_prompt_tokens || 0) + (ln.last_output_tokens || 0))} tok`;
+          footRight = `${reuse ? `${reuse} · ` : ""}${agoText}完成`;
+        } else {
+          footLeft = "尚无完成请求记录";
+          footRight = "";
+        }
+      }
+      cards.push(`<div class="card lane-card" data-state="${st}">
+        <div class="lane-card__head">
+          <span class="lane-tag">L${i + 1}</span><span class="lane-card__title">通道 ${i + 1}</span>
+          <div class="lane-card__state"><span class="badge st-${st}">${stName}</span></div>
+        </div>
+        <div class="lane-card__main"><div class="lane-card__value">${valueHtml}</div><div class="lane-card__sub">${esc(subText)}</div></div>
+        <div class="lane-card__bar-label"><span>${esc(barLeft)}</span><b>${esc(barRight)}</b></div>
+        <div class="state-progress lane-card__bar ${barClass}"><i style="width:${barPct.toFixed(1)}%"></i></div>
+        <div class="lane-card__foot"><span>${esc(footLeft)}</span><span>${esc(footRight)}</span></div>
+      </div>`);
     }
-    $("stateLabel").textContent = label;
-    $("stateDetail").textContent = `通道 ${activeL}/${maxConc} · 解码 ${decodeL} · 预填 ${prefillL} · 排队 ${queued}`;
+    grid.innerHTML = cards.join("");
 
-    const last = ov.requests?.[0] || {};
-    const hintParts = [];
-    if (live.tok_s != null && decodeL > 0) hintParts.push(`聚合 ${fmtNum(live.tok_s, 1)} tok/s`);
-    if (live.prefill_tok_s_mean != null && prefillL > 0) hintParts.push(`预填 ${fmtNum(live.prefill_tok_s_mean, 0)} tok/s`);
-    if (live.batch_size != null && activeL > 0) hintParts.push(`批均 ${Number(live.batch_size).toFixed(2)}`);
-    $("stateHint").textContent = hintParts.length ? hintParts.join(" · ")
-      : last.id ? `最近完成 #${esc(last.id)}${last.decode_tps ? ` · ${fmtNum(last.decode_tps, 1)} tok/s` : ""}` : "";
+    const queued = live.queued || 0;
+    const qs = $("queueStrip");
+    qs.hidden = queued <= 0;
+    if (queued > 0) {
+      const maxP = ov.engine?.max_pending || 0;
+      $("queueStripText").textContent = `排队 ${fmtNum(queued)} 个请求${maxP ? ` / 上限 ${maxP}` : ""}`;
+      $("queueStripNote").textContent = "同会话优先回原通道复用前缀，可能有空闲通道仍在等原通道";
+      $("queueStripBar").style.width = `${maxP ? Math.min(100, queued / maxP * 100) : 100}%`;
+    }
+  }
 
-    // 进度条表示通道占用率，不再拿最后一个已完成请求的上下文长度冒充进度。
-    $("stateBar").style.width = `${Math.max(0, Math.min(100, activeL / maxConc * 100))}%`;
-    $("stateBar").parentElement.dataset.tone = queued > 0 ? "warn" : "";
-
+  function renderMonitor(ov) {
+    renderLaneGrid(ov);
     renderMetrics(ov);
     renderChart(ov.series);
     renderRequests(ov.requests, ov.totals, live);

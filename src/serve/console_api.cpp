@@ -552,29 +552,39 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
     const auto last = requests_.empty() ? RequestRow{} : requests_.back();
     const double now = now_seconds();
     const int max_concurrency = std::max(1, std::min(16, static_cast<int>(options.max_concurrency)));
-    // running_requests counts occupied scheduler slots (prefill lane included);
-    // prefilling_requests (0/1) is the single global prefill stage within them.
-    const int active_lanes  = std::min(max_concurrency, static_cast<int>(engine.running_requests));
-    const int decode_lanes  = std::max(0, active_lanes - std::min(active_lanes, static_cast<int>(engine.prefilling_requests)));
-    const int prefill_lanes = std::min(active_lanes, static_cast<int>(engine.prefilling_requests));
-    const int free_lanes    = std::max(0, max_concurrency - active_lanes);
-    const bool active = active_lanes > 0 || engine.prefilling_requests > 0;
+    const bool has_engine_lanes = !engine.lanes.empty() && engine.attached && engine.residency_state == "gpu";
+    // Prefer exact per-lane snapshots from the executor over aggregate running counts.
+    int active_lanes  = 0;
+    int prefill_lanes = 0;
+    if (has_engine_lanes) {
+        for (int i = 0; i < max_concurrency && i < static_cast<int>(engine.lanes.size()); ++i) {
+            if (engine.lanes[i].occupied) { ++active_lanes; }
+            if (engine.lanes[i].prefilling) { ++prefill_lanes; }
+        }
+    } else {
+        active_lanes  = std::min(max_concurrency, static_cast<int>(engine.running_requests));
+        prefill_lanes = std::min(active_lanes, static_cast<int>(engine.prefilling_requests));
+    }
+    const int decode_lanes = std::max(0, active_lanes - prefill_lanes);
+    const int free_lanes   = std::max(0, max_concurrency - active_lanes);
+    const bool active = active_lanes > 0 || prefill_lanes > 0;
     const std::string state = !engine.attached ? "error"
                               : engine.residency_state != "gpu" ? "unloaded"
-                              : decode_lanes == 0 && engine.prefilling_requests > 0 ? "reading"
+                              : decode_lanes == 0 && prefill_lanes > 0 ? "reading"
                               : active ? "generating" : "idle";
 
     // Live aggregate tok/s from monotonic engine counters over the wall time between
     // overview polls (browser polls ~3 s). Falls back to the last 1 s log throughput
     // sample when it is fresh. Never reuses last request's per-request average.
+    const bool delta_ok = stats_sample_valid_ && now - stats_sample_at_ >= 0.5;
+    const double stats_dt = delta_ok ? (now - stats_sample_at_) : 0.0;
     double rate_decode  = -1.0;
     double rate_prefill = -1.0;
-    if (stats_sample_valid_ && now - stats_sample_at_ >= 0.5 &&
+    if (delta_ok &&
         engine.committed_decode_tokens >= stats_decode_tokens_ &&
         engine.computed_prefill_tokens >= stats_prefill_tokens_) {
-        const double dt = now - stats_sample_at_;
-        rate_decode  = static_cast<double>(engine.committed_decode_tokens - stats_decode_tokens_) / dt;
-        rate_prefill = static_cast<double>(engine.computed_prefill_tokens - stats_prefill_tokens_) / dt;
+        rate_decode  = static_cast<double>(engine.committed_decode_tokens - stats_decode_tokens_) / stats_dt;
+        rate_prefill = static_cast<double>(engine.computed_prefill_tokens - stats_prefill_tokens_) / stats_dt;
     }
     stats_sample_at_         = now;
     stats_decode_tokens_     = engine.committed_decode_tokens;
@@ -601,9 +611,31 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
     nlohmann::json lanes_json = nlohmann::json::array();
     for (int i = 0; i < max_concurrency; ++i) {
         const auto& ls = lanes_[i];
+        ConsoleEngineStats::LaneStats el;
+        if (has_engine_lanes && i < static_cast<int>(engine.lanes.size())) { el = engine.lanes[i]; }
+        bool lane_rate_ok = false;
+        double lane_rate  = 0.0;
+        if (has_engine_lanes) {
+            if (delta_ok && el.occupied && !el.prefilling && prev_lane_occ_[i] &&
+                !prev_lane_pref_[i] && el.generated_tokens >= prev_lane_gen_[i]) {
+                lane_rate_ok = true;
+                lane_rate    = static_cast<double>(el.generated_tokens - prev_lane_gen_[i]) / stats_dt;
+            }
+            prev_lane_gen_[i]  = el.generated_tokens;
+            prev_lane_occ_[i]  = el.occupied;
+            prev_lane_pref_[i] = el.prefilling;
+        }
+        const bool occupied = has_engine_lanes && el.occupied;
+        const std::string lane_state = !occupied ? "idle" : el.prefilling ? "prefilling" : "generating";
         lanes_json.push_back({
-            {"index", i + 1}, {"known", ls.known},
-            {"resident_frontier", ls.resident_frontier},
+            {"index", i + 1}, {"occupied", occupied}, {"state", lane_state},
+            {"prefilling", el.prefilling}, {"decode_ready", el.decode_ready},
+            {"prompt_tokens", occupied ? el.prompt_tokens : 0},
+            {"generated_tokens", occupied ? el.generated_tokens : 0},
+            {"context_tokens", occupied ? static_cast<std::uint64_t>(el.prompt_tokens) + el.generated_tokens : el.retained_tokens},
+            {"retained_tokens", el.retained_tokens},
+            {"tok_s", lane_rate_ok ? nlohmann::json(lane_rate) : nlohmann::json(nullptr)},
+            {"known", ls.known},
             {"last_prompt_tokens", ls.last_prompt}, {"last_output_tokens", ls.last_output},
             {"last_at", ls.last_at}, {"reuse_path", ls.reuse_path},
         });
@@ -614,7 +646,7 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
         {"active_lanes", active_lanes}, {"decode_lanes", decode_lanes},
         {"prefill_lanes", prefill_lanes}, {"free_lanes", free_lanes},
         {"max_concurrency", max_concurrency},
-        {"prefilling", engine.prefilling_requests}, {"waiting", engine.waiting_requests},
+        {"prefilling", prefill_lanes}, {"waiting", engine.waiting_requests},
         {"queued", engine.waiting_requests},
         {"prompt_tokens", active ? last.prompt_tokens : 0},
         {"prompt_total", active ? last.prompt_tokens : 0},

@@ -137,6 +137,7 @@ button { cursor: pointer; }
 main { flex: 1; min-height: 0; height: auto; }
 .view { height: 100%; }
 .view[hidden] { display: none !important; }
+[hidden] { display: none !important; }
 
 /* 窄屏才出现的按钮 / 抽屉遮罩（桌面端始终隐藏） */
 .only-narrow, .only-tiny { display: none !important; }
@@ -343,15 +344,6 @@ body.settings-open .drawer-backdrop, body.sidebar-open .drawer-backdrop {
 .tp-stat.batch strong { color: var(--accent); }
 .dot.batch { background: var(--accent); }
 .head-side { display: flex; align-items: center; gap: 10px; }
-.lane-list { display: grid; gap: 6px; margin: 0 0 4px; }
-.lane-item {
-  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
-  border-radius: var(--radius-sm); background: var(--panel-2); border: 1px solid var(--border-soft);
-}
-.lane-item .lane-tag { flex: none; }
-.lane-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
-.lane-meta b { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.lane-meta small { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 .lane-tag {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 26px; height: 20px; padding: 0 6px; border-radius: 5px;
@@ -360,6 +352,29 @@ body.settings-open .drawer-backdrop, body.sidebar-open .drawer-backdrop {
 }
 tr.is-live td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .tag.run { background: var(--accent-soft); color: var(--accent-text); border-color: transparent; }
+.lane-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.lane-grid.cols-1 { grid-template-columns: minmax(0, 1fr); }
+.lane-card { display: flex; flex-direction: column; gap: 10px; }
+.lane-card__head { display: flex; align-items: center; gap: 10px; }
+.lane-card__title { font-size: 14px; font-weight: 700; }
+.lane-card__state { margin-left: auto; }
+.lane-card__state .badge { opacity: 1; background: var(--panel-2); color: var(--muted); border-color: var(--border); }
+.lane-card__state .badge.st-generating { color: var(--accent-text); background: var(--accent-soft); border-color: transparent; }
+.lane-card__state .badge.st-prefilling { color: var(--info); background: color-mix(in srgb, var(--info) 12%, transparent); border-color: transparent; }
+.lane-card__main { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.lane-card__value { font-size: 30px; font-weight: 900; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.lane-card__value small { font-size: 13px; font-weight: 600; color: var(--muted); margin-left: 4px; }
+.lane-card__value.is-text { font-size: 22px; }
+.lane-card__value.is-prefill { color: var(--info); }
+.lane-card__value.is-idle { color: var(--muted); font-weight: 700; }
+.lane-card__sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+.lane-card__bar-label { display: flex; justify-content: space-between; gap: 10px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.lane-card__bar-label b { color: var(--text); font-weight: 600; }
+.lane-card__bar.is-prefill i { background: var(--info); }
+.lane-card__bar.is-retained i { background: color-mix(in srgb, var(--accent) 55%, var(--panel-3)); }
+.lane-card__foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 14px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.queue-strip { padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; }
+.queue-strip__row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 12px; font-variant-numeric: tabular-nums; }
 .bar-row { display: flex; justify-content: space-between; gap: 10px; margin: 12px 0 5px; font-size: 11px; color: var(--muted); }
 .bar-row b { color: var(--text); font-variant-numeric: tabular-nums; font-weight: 600; }
 .kv-note { color: var(--muted); font-size: 11px; margin: 12px 0 0; line-height: 1.55; }
@@ -442,6 +457,10 @@ tr.is-live td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
     box-shadow: var(--shadow-bar);
   }
   body.settings-open .settings { transform: none; visibility: visible; }
+}
+
+@media (max-width: 900px) {
+  .lane-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 760px) {

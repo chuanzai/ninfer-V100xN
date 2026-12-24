@@ -89,22 +89,13 @@
   <!-- 监控 -->
   <section class="view" id="view-monitor" hidden>
     <div class="monitor">
-      <div class="card state-card" id="monitorState">
-        <div class="state-card__head">
-          <span class="state-label">模型状态</span>
-          <div class="badges" id="stateBadges">
-            <span class="badge" data-s="idle">空闲</span>
-            <span class="badge" data-s="unloaded">已卸载</span>
-            <span class="badge" data-s="reading">读取提示</span>
-            <span class="badge" data-s="generating">生成中</span>
-            <span class="badge" data-s="parallel">双路并行</span>
-            <span class="badge" data-s="queued">排队中</span>
-            <span class="badge" data-s="error">出错</span>
-          </div>
-          <span class="state-detail" id="stateDetail"></span>
+      <div class="lane-grid" id="laneGrid"></div>
+      <div class="card queue-strip" id="queueStrip" hidden>
+        <div class="queue-strip__row">
+          <b id="queueStripText">排队中</b>
+          <span class="hint" id="queueStripNote"></span>
         </div>
-        <div class="state-card__row"><span id="stateLabel">—</span><span class="hint" id="stateHint"></span></div>
-        <div class="state-progress"><i id="stateBar"></i></div>
+        <div class="state-progress warm"><i id="queueStripBar"></i></div>
       </div>
 
       <div class="metric-grid" id="metricGrid"></div>
@@ -144,7 +135,6 @@
             <li id="ctxRowAnswer"><i class="ctx-key answer" id="ctxKeyAnswer"></i><span id="ctxLabelAnswer">回答</span><b id="ctxLegAnswer">—</b></li>
             <li id="ctxRowFree"><i class="ctx-key free" id="ctxKeyFree"></i><span id="ctxLabelFree">空闲</span><b id="ctxLegFree">—</b></li>
           </ul>
-          <div class="lane-list" id="laneList" hidden></div>
           <div id="kvWinGroup" hidden>
             <div class="bar-row"><span>GPU 驻留窗口</span><b id="kvWinText">—</b></div>
             <div class="state-progress"><i id="kvWinBar"></i></div>

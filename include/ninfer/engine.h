@@ -79,6 +79,17 @@ struct LiveSession {
     std::function<LiveDecision(PreparedPrompt,std::uint32_t,const std::function<bool()>&)> advance;
 };
 
+// Point-in-time per-lane snapshot for observability (management console). Owned and
+// published on the executor worker thread, so no slot pointers escape to callers.
+struct LaneRuntimeStats {
+    bool occupied            = false; // slot holds an in-flight request
+    bool prefilling          = false; // this lane is the staged prefill lane
+    bool decode_ready        = false; // request is ready for decode rounds
+    std::uint32_t prompt_tokens     = 0; // prompt tokens of the in-flight request
+    std::uint32_t generated_tokens  = 0; // committed decode tokens so far on this slot
+    std::uint32_t retained_tokens   = 0; // reusable prefix held on an idle lane
+};
+
 class Engine {
 public:
     explicit Engine(EngineOptions options);
@@ -122,6 +133,7 @@ public:
     [[nodiscard]] LoadSummary load_summary() const;
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
+    [[nodiscard]] std::vector<LaneRuntimeStats> lane_stats() const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     void reset_memory_peaks() noexcept;
 
