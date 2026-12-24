@@ -901,7 +901,7 @@
     renderLaneGrid(ov);
     renderMetrics(ov);
     renderChart(ov.series);
-    renderRequests(ov.requests, ov.totals, live);
+    renderRequests(ov.requests, ov.totals, ov.live);
     renderContext(ov);
     renderResourceBars(ov);
     renderConversationCache(ov);
