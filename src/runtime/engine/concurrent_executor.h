@@ -850,14 +850,29 @@ private:
         const auto retained_frontier = [&](std::uint32_t lane) {
             return instance_.program->retained_frontier_lane(lane);
         };
-        // Short requests may take an idle lane even if that lane holds retained state
-        // from a previous conversation: waiting behind a busy lane hurts latency more
-        // than evicting a state that can be restored from the host prefix cache.
+        const auto lane_reuse = [&](std::uint32_t lane) {
+            try {
+                return instance_.program->plan_request_for_lane(
+                           lane, request->prompt, *request->base_plan).summary().reusable_prompt_tokens;
+            } catch (...) {
+                return std::uint32_t{0};
+            }
+        };
+        // Session stickiness: a continuation whose prefix lives on a lane waits for
+        // that lane when it is busy instead of switching to an idle lane with no
+        // reusable prefix (which would full-reset the conversation and recompute
+        // the whole prompt). Requests with no reusable prefix on any lane may take
+        // any idle lane, even one holding retained state from another conversation.
+        std::uint32_t best_reuse = 0;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            best_reuse = std::max(best_reuse, lane_reuse(lane));
+        }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] != nullptr) { continue; }
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
+            if (best_reuse != 0 && reuse != best_reuse) { continue; }
             if (instance_.program->can_admit_lane(lane, plan) &&
                 improves(reuse, retained_frontier(lane))) {
                 selected           = LaneChoice{.lane = lane};
@@ -872,6 +887,7 @@ private:
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
+            if (best_reuse != 0 && reuse != best_reuse) { continue; }
             if (instance_.program->can_admit_lane_after_retained_eviction(lane, plan) &&
                 improves(reuse, retained_frontier(lane))) {
                 selected           = LaneChoice{.lane = lane, .evict_retained = true};
