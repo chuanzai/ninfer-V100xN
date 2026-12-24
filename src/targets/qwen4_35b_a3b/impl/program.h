@@ -4,6 +4,8 @@
 #include "targets/qwen4_35b_a3b/impl/text_decoder.h"
 #include "runtime/contract/transient_region.h"
 
+#include <mutex>
+
 namespace ninfer::targets::qwen4_35b_a3b {
 
 struct RequestPlan {
@@ -67,6 +69,9 @@ private:
     class Impl;
     class LiveVision;
     std::unique_ptr<LiveVision> live_;
+    // CPU Vision encoding may run on concurrent request threads; the shared
+    // host embedding cache is serialized without holding the GPU execution lock.
+    mutable std::mutex media_mutex_;
     std::vector<std::unique_ptr<Impl>> lanes_;
     static constexpr std::uint32_t stride=8;
     std::array<TokenId,kMaximumConcurrency*stride> tokens_{};

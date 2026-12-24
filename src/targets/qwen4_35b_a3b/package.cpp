@@ -18,8 +18,10 @@ template<class Reserve>
 runtime::KvCapacityResolution resolve_capacity(const EngineOptions& options, std::size_t available,
                                               Reserve reserve) {
     const bool automatic=options.kv_capacity.mode==KvCapacityMode::Automatic;
-    const auto requested=automatic?(options.ram_kv.gpu_tokens?options.ram_kv.gpu_tokens:options.max_context)
-                                  :options.kv_capacity.explicit_tokens;
+    // RAM-KV resolves the physical resident window per lane; --kv-capacity
+    // (when explicit) is the aggregate window across all lanes.
+    const auto requested=options.ram_kv.gpu_tokens?options.ram_kv.gpu_tokens:
+        (automatic?options.max_context:options.kv_capacity.explicit_tokens);
     const auto ceiling=(requested+page_tokens-1)/page_tokens;
     const auto headroom=options.kv_capacity.automatic_headroom_bytes;
     const auto floor=options.ram_kv.gpu_tokens
@@ -118,10 +120,13 @@ StartupPlan plan_startup(const EngineOptions& options,int ranks,int sm,artifact:
         throw std::invalid_argument("Qwen4 adaptive proposer selection requires DFlash2-7 and a positive interval");
     if(identity.model_id!=Package::model_id || (identity.weights_id!="nvfp4" && !packed))
         throw std::invalid_argument("unregistered Qwen4 NVFP4 storage profile");
-    if(sm!=70 || options.pp!=1 || !options.max_concurrency || options.max_concurrency>kMaximumConcurrency || (options.max_concurrency>1 && (ranks!=4 || options.enable_vision)) || options.storage_device>=0 ||
+    const bool concurrent_ok=ranks==4&&!options.enable_vision ||
+        (ranks==2&&(!options.enable_vision || options.vision_device==VisionDevice::Cpu));
+    if(sm!=70 || options.pp!=1 || !options.max_concurrency || options.max_concurrency>kMaximumConcurrency ||
+        (options.max_concurrency>1 && !concurrent_ok) || options.storage_device>=0 ||
         options.esp_projection || options.volta_long_attention ||
         options.rope_mode!=RopeMode::Native || options.kv_cache!=KvCacheStorage::Int8Group64)
-        throw std::invalid_argument("Qwen4 requires SM70 TP1/2/4 PP1, concurrency above one only for TP4 text, and native QSA/RoPE with INT8 group-64 KV");
+        throw std::invalid_argument("Qwen4 requires SM70 TP1/2/4 PP1, concurrency above one only for TP4 text or TP2 text/CPU Vision, and native QSA/RoPE with INT8 group-64 KV");
     const bool ram=options.ram_kv.gpu_tokens!=0;
     if(dflash && (ranks!=4 || ram ||
         options.speculative.draft_tokens!=7 || options.speculative.adaptive_mtp || options.prefill_chunk<8))
@@ -134,8 +139,9 @@ StartupPlan plan_startup(const EngineOptions& options,int ranks,int sm,artifact:
             throw std::invalid_argument("Qwen4 RAM KV requires TP2 Text or CPU Vision, a page-aligned GPU cap covering the prefill floor, and a host archive budget");
         (void)options.ram_kv.resident_window(options.max_context,minimum);
         if(options.kv_capacity.mode==KvCapacityMode::Explicit &&
-           options.kv_capacity.explicit_tokens!=options.ram_kv.gpu_tokens)
-            throw std::invalid_argument("Qwen4 RAM KV capacity must equal its physical GPU token cap");
+           options.kv_capacity.explicit_tokens!=
+               static_cast<std::uint64_t>(options.ram_kv.gpu_tokens)*options.max_concurrency)
+            throw std::invalid_argument("Qwen4 RAM KV capacity must equal its physical GPU token cap times concurrency");
     }
     if(options.vision_device==VisionDevice::GpuTP4 && (!options.enable_vision || ranks!=4))
         throw std::invalid_argument("Qwen4 gpu-tp4 requires Vision and four ranks");
@@ -225,8 +231,11 @@ LoadSummary estimate_memory(const EngineOptions& options){
         ?options.max_context:options.kv_capacity.explicit_tokens;
     const auto capacity=options.ram_kv.gpu_tokens?tokens:(tokens+page_tokens-1)/page_tokens*page_tokens;
     const auto geometry=startup.layout(options,ranks,capacity,true);
-    if(options.ram_kv.gpu_tokens && geometry.ram_archive>options.ram_kv.budget_bytes/ranks)
-        throw std::invalid_argument("Qwen4 packed RAM KV archive exceeds the configured host budget");
+    if(options.ram_kv.gpu_tokens){
+        const auto archive=static_cast<std::uint64_t>(geometry.ram_archive)*ranks*options.max_concurrency;
+        if(archive>options.ram_kv.budget_bytes)
+            throw std::invalid_argument("Qwen4 packed RAM KV archive exceeds the configured host budget");
+    }
     LoadSummary summary;
     summary.tp=ranks;
     for(int rank=0;rank<ranks;++rank){
@@ -251,7 +260,8 @@ Registered construct(const EngineOptions& options,ExecutionContext& execution,ar
         auto candidate=options;
         candidate.ram_kv.gpu_tokens=pages*page_tokens;
         const auto geometry=startup.layout(candidate,execution.device_count,options.max_context);
-        if(geometry.ram_archive>options.ram_kv.budget_bytes/execution.device_count)
+        const auto archive=static_cast<std::uint64_t>(geometry.ram_archive)*execution.device_count*options.max_concurrency;
+        if(archive>options.ram_kv.budget_bytes)
             throw std::invalid_argument("Qwen4 packed RAM KV archive exceeds the configured host budget");
         return geometry.total()+sampler_bytes;
     };

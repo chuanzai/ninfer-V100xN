@@ -631,6 +631,7 @@ double Program::prepare_media(PreparedPrompt& prompt,const PreparationControl& c
         return std::chrono::duration<double>(Clock::now()-start).count();
     }
     if(!lanes_[0]->host_vision)return 0;
+    std::lock_guard<std::mutex> media_guard(media_mutex_);
     const auto started=Clock::now();
     for(auto& item:prompt.vision_items){
         auto& cache=lanes_[0]->cpu_images;
@@ -1067,7 +1068,7 @@ MemorySummary Program::memory_summary()const noexcept{
     memory.kv_capacity=p.options.ram_kv.gpu_tokens?p.options.ram_kv.gpu_tokens:p.capacity;
     memory.kv_cache=KvCacheStorage::Int8Group64;memory.weights={p.weight_bytes,p.weight_bytes,p.weight_bytes};
     memory.ram_kv_gpu_tokens=p.options.ram_kv.gpu_tokens;
-    memory.ram_kv_archive_bytes=p.layout.ram_archive*p.execution.device_count;
+    memory.ram_kv_archive_bytes=p.layout.ram_archive*p.execution.device_count*lanes_.size();
     memory.ram_kv_transfer_bytes=p.decoder.ram_transfer_bytes();
     const auto layout=decoder_memory();
     const auto persistent=layout.persistent+layout.prepared+layout.prefill_packets+layout.kv+layout.external_features+
