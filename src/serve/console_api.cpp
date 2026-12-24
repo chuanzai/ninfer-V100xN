@@ -162,6 +162,7 @@ void ConsoleApi::refresh_log() {
         throughput_batch_.clear();
         last_tp_at_ = last_tp_decode_ = last_tp_prefill_ = 0;
         last_tp_batch_ = last_tp_batch_at_ = 0;
+        server_instance_.clear();
     }
     probe.close();
 
@@ -171,13 +172,14 @@ void ConsoleApi::refresh_log() {
     }
     input.seekg(static_cast<std::streamoff>(offset));
     std::string line;
-    bool first_line = true;
+    std::size_t committed = offset;
     while (std::getline(input, line)) {
-        if (offset != 0 && first_line) {
-            first_line = false; // partial line left from the previous read
-            continue;
+        if (input.eof()) {
+            // Trailing bytes are not newline-terminated yet (writer mid-flush). Do not
+            // process or commit them; re-read from the same offset once complete.
+            break;
         }
-        first_line = false;
+        committed += line.size() + 1; // binary mode: one '\n' byte per complete line
         if (line.empty()) {
             continue;
         }
@@ -187,6 +189,13 @@ void ConsoleApi::refresh_log() {
         } catch (...) {
             continue;
         }
+        const std::string inst = json_string(event, "server_instance_id");
+        if (!server_instance_.empty() && !inst.empty() && inst != server_instance_) {
+            // A new server process starts request_id numbering fresh; none of the old
+            // process's in-flight requests can still be running.
+            in_flight_.clear();
+        }
+        if (!inst.empty()) { server_instance_ = inst; }
         const std::string kind = json_string(event, "event");
         const auto req = event.value("request", nlohmann::json::object());
         const double at_s = json_number(event, "timestamp_unix_ms") / 1000.0;
@@ -295,7 +304,7 @@ void ConsoleApi::refresh_log() {
             requests_.pop_front();
         }
     }
-    log_size_  = size;
+    log_size_  = committed;
     log_loaded_ = true;
 }
 

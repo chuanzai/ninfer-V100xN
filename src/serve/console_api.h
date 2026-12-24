@@ -131,6 +131,7 @@ private:
     mutable std::mutex mutex_;
     std::size_t log_size_       = 0;
     bool log_loaded_            = false;
+    std::string server_instance_;
     std::deque<RequestRow> requests_;
     LogTotals totals_;
     std::map<std::int64_t, InFlightRow> in_flight_;
