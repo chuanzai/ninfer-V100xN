@@ -10,9 +10,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -78,6 +80,25 @@ private:
         double prefill_tps       = 0;
         double accept_rate       = 0;
         std::string finish;
+        int lane                 = 0;
+        double resident_frontier = 0;
+    };
+
+    struct InFlightRow {
+        double at               = 0;
+        std::string protocol;
+        bool stream             = false;
+        int max_output_tokens   = 0;
+        int media_items         = 0;
+    };
+
+    struct LaneSummary {
+        double resident_frontier = 0;
+        int last_prompt          = 0;
+        int last_output          = 0;
+        double last_at           = 0;
+        bool known               = false;
+        std::string reuse_path;
     };
 
     struct LogTotals {
@@ -102,6 +123,19 @@ private:
     bool log_loaded_            = false;
     std::deque<RequestRow> requests_;
     LogTotals totals_;
+    std::map<std::int64_t, InFlightRow> in_flight_;
+    std::array<LaneSummary, 16> lanes_{};
+    double last_tp_at_           = 0;
+    double last_tp_decode_       = 0;
+    double last_tp_prefill_      = 0;
+    double last_tp_batch_        = 0;
+    double last_tp_batch_at_     = 0;
+    // Monotonic RuntimeStats snapshot used to compute live aggregate tok/s
+    // between overview polls without attributing per-request averages to the engine.
+    double stats_sample_at_      = 0;
+    std::uint64_t stats_decode_tokens_  = 0;
+    std::uint64_t stats_prefill_tokens_ = 0;
+    bool stats_sample_valid_     = false;
     std::deque<HostSample> history_;
     // Cumulative disk byte counters from the previous sample. Keeping them here
     // lets the disk rate average over the whole polling interval instead of a
@@ -111,6 +145,7 @@ private:
     double disk_prev_write_bytes_ = 0;
     std::vector<double> throughput_decode_;
     std::vector<double> throughput_prefill_;
+    std::vector<double> throughput_batch_;
 };
 
 } // namespace ninfer::serve

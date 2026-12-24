@@ -97,6 +97,7 @@
             <span class="badge" data-s="unloaded">已卸载</span>
             <span class="badge" data-s="reading">读取提示</span>
             <span class="badge" data-s="generating">生成中</span>
+            <span class="badge" data-s="parallel">双路并行</span>
             <span class="badge" data-s="queued">排队中</span>
             <span class="badge" data-s="error">出错</span>
           </div>
@@ -113,6 +114,7 @@
         <div class="throughput-head">
           <div class="tp-stat decode"><span><i class="dot decode"></i>解码</span><strong id="throughputDecode">—</strong><small>tok/s</small></div>
           <div class="tp-stat prefill"><span><i class="dot prefill"></i>预填充</span><strong id="throughputPrefill">—</strong><small>tok/s</small></div>
+          <div class="tp-stat batch"><span><i class="dot batch"></i>并发批</span><strong id="throughputBatch">—</strong><small>路</small></div>
         </div>
         <div class="chart-wrap">
           <svg id="throughputChart" viewBox="0 0 600 160" preserveAspectRatio="none"></svg>
@@ -126,7 +128,7 @@
 
       <div class="panel-grid">
         <div class="card ctx-card">
-          <div class="card-head"><h3>上下文填充</h3><span class="hint">最近一次请求</span></div>
+          <div class="card-head"><h3 id="ctxCardTitle">上下文填充</h3><span class="hint" id="ctxCardHint">最近一次请求</span></div>
           <div class="ctx-gauge">
             <svg class="ctx-gauge-svg" viewBox="0 0 120 120" aria-hidden="true">
               <circle class="ctx-track" cx="60" cy="60" r="50"></circle>
@@ -137,12 +139,17 @@
             <div class="ctx-gauge-label"><strong id="ctxPct">—</strong><span id="ctxSub">—</span></div>
           </div>
           <ul class="ctx-legend">
-            <li id="ctxRowCached"><i class="ctx-key cached"></i><span>已缓存</span><b id="ctxLegCached">—</b></li>
-            <li id="ctxRowRead"><i class="ctx-key reading"></i><span>读取中</span><b id="ctxLegRead">—</b></li>
-            <li id="ctxRowAnswer"><i class="ctx-key answer"></i><span>回答</span><b id="ctxLegAnswer">—</b></li>
-            <li><i class="ctx-key free"></i><span>空闲</span><b id="ctxLegFree">—</b></li>
+            <li id="ctxRowCached"><i class="ctx-key cached" id="ctxKeyCached"></i><span id="ctxLabelCached">已缓存</span><b id="ctxLegCached">—</b></li>
+            <li id="ctxRowRead"><i class="ctx-key reading" id="ctxKeyRead"></i><span id="ctxLabelRead">读取中</span><b id="ctxLegRead">—</b></li>
+            <li id="ctxRowAnswer"><i class="ctx-key answer" id="ctxKeyAnswer"></i><span id="ctxLabelAnswer">回答</span><b id="ctxLegAnswer">—</b></li>
+            <li id="ctxRowFree"><i class="ctx-key free" id="ctxKeyFree"></i><span id="ctxLabelFree">空闲</span><b id="ctxLegFree">—</b></li>
           </ul>
-          <div class="bar-row"><span>前缀缓存预算</span><b id="slotsText">—</b></div>
+          <div class="lane-list" id="laneList" hidden></div>
+          <div id="kvWinGroup" hidden>
+            <div class="bar-row"><span>GPU 驻留窗口</span><b id="kvWinText">—</b></div>
+            <div class="state-progress"><i id="kvWinBar"></i></div>
+          </div>
+          <div class="bar-row"><span id="slotsLabel">前缀缓存预算</span><b id="slotsText">—</b></div>
           <div class="state-progress"><i id="slotsBar"></i></div>
           <div class="bar-row"><span>系统内存</span><b id="ramText">—</b></div>
           <div class="state-progress"><i id="ramBar"></i></div>
@@ -152,9 +159,9 @@
         </div>
 
         <div class="card req-card">
-          <div class="card-head"><h3>最近请求</h3><button class="btn small" id="reqAllBtn" hidden>显示全部</button></div>
+          <div class="card-head"><h3>最近请求</h3><div class="head-side"><span class="hint" id="reqLiveHint"></span><button class="btn small" id="reqAllBtn" hidden>显示全部</button></div></div>
           <div class="table-scroll" id="reqWrap"><table class="req-table">
-            <thead><tr><th>时间</th><th>状态</th><th class="num">提示词</th><th class="num">复用</th><th class="num">输出</th><th class="num">预填充 t/s</th><th class="num">解码 t/s</th><th class="num">首字延迟</th><th class="num">耗时</th></tr></thead>
+            <thead><tr><th>时间</th><th>状态</th><th>通道</th><th class="num">提示词</th><th class="num">复用</th><th class="num">输出</th><th class="num">预填充 t/s</th><th class="num">解码 t/s</th><th class="num">首字延迟</th><th class="num">耗时</th></tr></thead>
             <tbody id="requestRows"></tbody>
           </table></div>
           <p class="req-totals" id="requestTotals"></p>

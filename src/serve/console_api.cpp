@@ -155,8 +155,13 @@ void ConsoleApi::refresh_log() {
     if (full_scan) {
         requests_.clear();
         totals_ = LogTotals{};
+        in_flight_.clear();
+        lanes_ = {};
         throughput_decode_.clear();
         throughput_prefill_.clear();
+        throughput_batch_.clear();
+        last_tp_at_ = last_tp_decode_ = last_tp_prefill_ = 0;
+        last_tp_batch_ = last_tp_batch_at_ = 0;
     }
     probe.close();
 
@@ -183,17 +188,56 @@ void ConsoleApi::refresh_log() {
             continue;
         }
         const std::string kind = json_string(event, "event");
+        const auto req = event.value("request", nlohmann::json::object());
+        const double at_s = json_number(event, "timestamp_unix_ms") / 1000.0;
+        std::int64_t req_id = -1;
+        if (req.contains("request_id") && req.at("request_id").is_number_integer()) {
+            req_id = req.at("request_id").get<std::int64_t>();
+        }
+
         if (kind == "throughput") {
             const auto rates = event.value("throughput_tokens_per_second", nlohmann::json::object());
-            throughput_decode_.push_back(json_number(rates, "decode"));
-            throughput_prefill_.push_back(json_number(rates, "prefill"));
+            const double decode_rate = json_number(rates, "decode");
+            const double prefill_rate = json_number(rates, "prefill");
+            throughput_decode_.push_back(decode_rate);
+            throughput_prefill_.push_back(prefill_rate);
+            last_tp_at_      = at_s;
+            last_tp_decode_  = decode_rate;
+            last_tp_prefill_ = prefill_rate;
+            double batch = 0;
+            const auto decode_batch = event.value("decode_batch", nlohmann::json::object());
+            if (decode_batch.contains("average_size") && decode_batch.at("average_size").is_number()) {
+                batch = decode_batch.at("average_size").get<double>();
+            }
+            throughput_batch_.push_back(batch);
+            if (batch > 0) {
+                last_tp_batch_    = batch;
+                last_tp_batch_at_ = at_s;
+            }
             if (throughput_decode_.size() > 120) {
                 throughput_decode_.erase(throughput_decode_.begin());
                 throughput_prefill_.erase(throughput_prefill_.begin());
+                throughput_batch_.erase(throughput_batch_.begin());
+            }
+            continue;
+        }
+        if (kind == "request_start") {
+            if (req_id >= 0) {
+                InFlightRow inf;
+                inf.at                = at_s;
+                inf.protocol          = json_string(req, "protocol");
+                inf.stream            = req.value("stream", false);
+                inf.max_output_tokens = json_int(req, "requested_output_tokens");
+                inf.media_items       = json_int(req, "media_item_count");
+                in_flight_[req_id]    = std::move(inf);
+                while (in_flight_.size() > 64) {
+                    in_flight_.erase(in_flight_.begin());
+                }
             }
             continue;
         }
         if (kind == "request_error" || kind == "request_rejected") {
+            if (req_id >= 0) { in_flight_.erase(req_id); }
             totals_.errors += 1;
             continue;
         }
@@ -201,14 +245,25 @@ void ConsoleApi::refresh_log() {
             continue;
         }
 
-        const auto req = event.value("request", nlohmann::json::object());
+        if (req_id >= 0) { in_flight_.erase(req_id); }
         const auto res = event.value("result", nlohmann::json::object());
         const auto timings = event.value("timings_seconds", nlohmann::json::object());
         const auto spec = event.value("speculative", nlohmann::json::object());
 
         RequestRow row;
-        row.id       = std::to_string(json_int(event, "request_id"));
-        row.at       = json_number(event, "timestamp_unix_ms") / 1000.0;
+        row.id       = req_id >= 0 ? std::to_string(req_id) : std::to_string(json_int(event, "request_id"));
+        row.at       = at_s;
+        row.lane     = json_int(res, "admission_lane");
+        row.resident_frontier = json_number(res, "resident_frontier_tokens");
+        if (row.lane >= 1 && row.lane <= static_cast<int>(lanes_.size())) {
+            auto& ls = lanes_[row.lane - 1];
+            ls.resident_frontier = row.resident_frontier;
+            ls.last_prompt       = json_int(res, "prompt_tokens");
+            ls.last_output       = json_int(res, "completion_tokens");
+            ls.last_at           = row.at;
+            ls.known             = true;
+            ls.reuse_path        = json_string(res, "prefix_reuse_path");
+        }
         row.protocol = json_string(req, "protocol");
         row.prompt_tokens  = json_int(res, "prompt_tokens");
         row.reused_tokens  = json_int(res, "prefix_cache_hit_tokens");
@@ -481,6 +536,8 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
             {"decode_tps", r.decode_tps}, {"decode_tok_s", r.decode_tps},
             {"prefill_tps", r.prefill_tps}, {"accept_rate", r.accept_rate},
             {"finish", r.finish}, {"hit_rate", nullptr}, {"pcie_share", nullptr},
+            {"lane", r.lane > 0 ? nlohmann::json(r.lane) : nlohmann::json(nullptr)},
+            {"resident_frontier", r.resident_frontier},
         });
     }
 
@@ -493,23 +550,82 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
     };
 
     const auto last = requests_.empty() ? RequestRow{} : requests_.back();
-    const bool active = engine.running_requests > 0 || engine.prefilling_requests > 0;
+    const double now = now_seconds();
+    const int max_concurrency = std::max(1, std::min(16, static_cast<int>(options.max_concurrency)));
+    // running_requests counts occupied scheduler slots (prefill lane included);
+    // prefilling_requests (0/1) is the single global prefill stage within them.
+    const int active_lanes  = std::min(max_concurrency, static_cast<int>(engine.running_requests));
+    const int decode_lanes  = std::max(0, active_lanes - std::min(active_lanes, static_cast<int>(engine.prefilling_requests)));
+    const int prefill_lanes = std::min(active_lanes, static_cast<int>(engine.prefilling_requests));
+    const int free_lanes    = std::max(0, max_concurrency - active_lanes);
+    const bool active = active_lanes > 0 || engine.prefilling_requests > 0;
     const std::string state = !engine.attached ? "error"
                               : engine.residency_state != "gpu" ? "unloaded"
-                              : engine.prefilling_requests > 0 && engine.running_requests == 0 ? "reading"
+                              : decode_lanes == 0 && engine.prefilling_requests > 0 ? "reading"
                               : active ? "generating" : "idle";
+
+    // Live aggregate tok/s from monotonic engine counters over the wall time between
+    // overview polls (browser polls ~3 s). Falls back to the last 1 s log throughput
+    // sample when it is fresh. Never reuses last request's per-request average.
+    double rate_decode  = -1.0;
+    double rate_prefill = -1.0;
+    if (stats_sample_valid_ && now - stats_sample_at_ >= 0.5 &&
+        engine.committed_decode_tokens >= stats_decode_tokens_ &&
+        engine.computed_prefill_tokens >= stats_prefill_tokens_) {
+        const double dt = now - stats_sample_at_;
+        rate_decode  = static_cast<double>(engine.committed_decode_tokens - stats_decode_tokens_) / dt;
+        rate_prefill = static_cast<double>(engine.computed_prefill_tokens - stats_prefill_tokens_) / dt;
+    }
+    stats_sample_at_         = now;
+    stats_decode_tokens_     = engine.committed_decode_tokens;
+    stats_prefill_tokens_    = engine.computed_prefill_tokens;
+    stats_sample_valid_      = true;
+
+    const bool tp_fresh = last_tp_at_ > 0 && now - last_tp_at_ < 3.5;
+    if (rate_decode < 0.0 && tp_fresh) { rate_decode = last_tp_decode_; }
+    if (rate_prefill < 0.0 && tp_fresh) { rate_prefill = last_tp_prefill_; }
+
+    nlohmann::json active_requests = nlohmann::json::array();
+    for (auto it = in_flight_.begin(); it != in_flight_.end();) {
+        if (now - it->second.at > 7200.0) { it = in_flight_.erase(it); continue; }
+        const auto& inf = it->second;
+        active_requests.push_back({
+            {"id", std::to_string(it->first)}, {"at", inf.at},
+            {"elapsed_s", std::max(0.0, now - inf.at)},
+            {"protocol", inf.protocol}, {"stream", inf.stream},
+            {"max_output_tokens", inf.max_output_tokens}, {"media_items", inf.media_items},
+        });
+        ++it;
+    }
+
+    nlohmann::json lanes_json = nlohmann::json::array();
+    for (int i = 0; i < max_concurrency; ++i) {
+        const auto& ls = lanes_[i];
+        lanes_json.push_back({
+            {"index", i + 1}, {"known", ls.known},
+            {"resident_frontier", ls.resident_frontier},
+            {"last_prompt_tokens", ls.last_prompt}, {"last_output_tokens", ls.last_output},
+            {"last_at", ls.last_at}, {"reuse_path", ls.reuse_path},
+        });
+    }
 
     nlohmann::json live = {
         {"state", state}, {"running", engine.running_requests},
+        {"active_lanes", active_lanes}, {"decode_lanes", decode_lanes},
+        {"prefill_lanes", prefill_lanes}, {"free_lanes", free_lanes},
+        {"max_concurrency", max_concurrency},
         {"prefilling", engine.prefilling_requests}, {"waiting", engine.waiting_requests},
         {"queued", engine.waiting_requests},
         {"prompt_tokens", active ? last.prompt_tokens : 0},
         {"prompt_total", active ? last.prompt_tokens : 0},
         {"reused", active ? last.reused_tokens : 0},
         {"prompt_read", active ? std::max(0, last.prompt_tokens - last.reused_tokens) : 0},
-        {"generated", state == "generating" ? last.output_tokens : 0},
-        {"tok_s", state == "generating" ? nlohmann::json(last.decode_tps) : nlohmann::json(nullptr)},
-        {"prefill_tok_s_mean", state == "reading" ? nlohmann::json(last.prefill_tps) : nlohmann::json(nullptr)},
+        {"generated", 0},
+        {"tok_s", decode_lanes > 0 && rate_decode >= 0.0 ? nlohmann::json(rate_decode) : nlohmann::json(nullptr)},
+        {"prefill_tok_s_mean", prefill_lanes > 0 && rate_prefill >= 0.0 ? nlohmann::json(rate_prefill) : nlohmann::json(nullptr)},
+        {"batch_size", active && now - last_tp_batch_at_ < 15.0 ? nlohmann::json(last_tp_batch_) : nlohmann::json(nullptr)},
+        {"last_decode_tps", last.decode_tps > 0 ? nlohmann::json(last.decode_tps) : nlohmann::json(nullptr)},
+        {"active_requests", std::move(active_requests)},
     };
 
     const int max_context = static_cast<int>(options.max_context);
@@ -525,8 +641,13 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
     };
     nlohmann::json engine_json = {
         {"model", engine.model_id}, {"max_context", options.max_context},
-        {"images", options.enable_vision}, {"kv", "int8"}, {"tp", options.tp},
-        {"spec", options.speculative.backend == SpeculativeBackend::Mtp ? "mtp" : nullptr},
+        {"images", options.enable_vision},
+        {"kv", options.kv_cache == KvCacheStorage::Int8Group64 ? "int8" : "bf16"},
+        {"tp", options.tp}, {"max_concurrency", max_concurrency},
+        {"ram_kv_window", options.ram_kv.gpu_tokens},
+        {"ram_kv_budget_bytes", options.ram_kv.budget_bytes},
+        {"max_pending", options.max_pending_requests},
+        {"spec", options.speculative.backend == SpeculativeBackend::Mtp ? nlohmann::json("mtp") : nlohmann::json(nullptr)},
         {"draft_tokens", options.speculative.draft_tokens},
     };
 
@@ -560,7 +681,8 @@ nlohmann::json ConsoleApi::overview(const ServeOptions& options,
         {"health", health}, {"residency", residency}, {"engine", engine_json},
         {"service", {{"flags", nlohmann::json::object()}}},
         {"machine", machine_json()}, {"history", history_json()},
-        {"live", live}, {"series", {{"decode", throughput_decode_}, {"prefill", throughput_prefill_}}},
+        {"live", live}, {"lanes", std::move(lanes_json)},
+        {"series", {{"decode", throughput_decode_}, {"prefill", throughput_prefill_}, {"batch", throughput_batch_}}},
         {"requests", requests}, {"requests_kept", requests_.size()},
         {"totals", totals}, {"speed_window", nlohmann::json::object()},
         {"conversation_cache", cache}, {"context", context},

@@ -367,16 +367,17 @@
       ? totals.output_tokens / (totals.decode_ms / 1000) : null;
     const avgPrefill = totals.prompt_ms > 0 && readTokens > 0
       ? readTokens / (totals.prompt_ms / 1000) : null;
-    const speed = live.state === "generating" ? live.tok_s
-      : avgDecode != null ? avgDecode : last.decode_tps;
-    const prefill = live.state === "reading" ? live.prefill_tok_s_mean
-      : live.state === "generating" ? last.prefill_tps
+    const maxConc = live.max_concurrency || ov.engine?.max_concurrency || ov.health?.max_concurrency || 1;
+    const isLiveDecode = live.tok_s != null && (live.decode_lanes ?? 1) > 0;
+    const speed = isLiveDecode ? live.tok_s : avgDecode != null ? avgDecode : last.decode_tps;
+    const prefill = live.prefill_tok_s_mean != null ? live.prefill_tok_s_mean
       : avgPrefill != null ? avgPrefill : last.prefill_tps;
 
     $("mv-model").textContent = ov.engine?.model || ov.health?.model || "—";
     $("ms-model").textContent = [
       ov.engine?.max_context ? `${kfmt(ov.engine.max_context)} 上下文` : "",
       ov.engine?.tp ? `TP ${ov.engine.tp}` : "",
+      maxConc > 1 ? `并发 ${maxConc}` : "",
     ].filter(Boolean).join(" · ");
     // 模型卡只留身份信息；平均值放到「解码速度」和「吞吐量」卡，避免重复。
     const facts = [];
@@ -389,14 +390,15 @@
     }
     $("modelFacts").innerHTML = facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
 
-    // 解码速度卡：一个大数字；当前值优先，空闲时回落到全程均值并说明。
-    const speedKind = live.state === "generating" ? "当前" : avgDecode != null ? "全程均值" : "最近一次";
-    setMetric("speed", speed == null ? null : fmtNum(speed, 1), "tok/s",
-      `${speedKind} · 明细见下方吞吐量`);
+    // 解码速度卡：活跃时显示所有在途请求的实时聚合吞吐，空闲时回落到单请求全程均值。
+    const speedSub = isLiveDecode
+      ? [`实时聚合 · ${live.decode_lanes} 路解码`, live.batch_size != null ? `批均 ${Number(live.batch_size).toFixed(2)}` : ""].filter(Boolean).join(" · ")
+      : avgDecode != null ? `单请求均值（全程）${last.decode_tps ? ` · 最近 ${fmtNum(last.decode_tps, 1)}` : ""}` : "首个请求完成后统计";
+    setMetric("speed", speed == null ? null : fmtNum(speed, 1), "tok/s", speedSub);
     sparkline("sp-speed", hist.tok_s || ov.series?.decode);
 
     // 吞吐量卡顶部的当前值（下方曲线是同一组数据的历史）。
-    updateThroughputHead(speed, prefill, avgDecode, avgPrefill, live.state);
+    updateThroughputHead(live, speed, prefill, avgDecode, avgPrefill);
 
     const used = gpus.reduce((a, g) => a + g.vram_used_mib, 0);
     const total = gpus.reduce((a, g) => a + g.vram_total_mib, 0);
@@ -446,19 +448,23 @@
     sparkline("sp-disk", diskRead.map((v, i) => Math.max(Number(v) || 0, Number(diskWrite[i]) || 0)));
   }
 
-  function updateThroughputHead(decode, prefill, avgDecode, avgPrefill, state) {
+  function updateThroughputHead(live, decode, prefill, avgDecode, avgPrefill) {
+    const state = live.state || "idle";
+    const active = state === "generating" || state === "reading" || (live.active_lanes || 0) > 0;
     const show = (id, value, fallback) => {
       const node = $(id);
       if (!node) return;
       node.textContent = value != null ? fmtNum(value, value < 10 ? 1 : 0) : (fallback != null ? fmtNum(fallback, 0) : "—");
     };
-    show("throughputDecode", decode, avgDecode);
-    show("throughputPrefill", prefill, avgPrefill);
+    show("throughputDecode", live.tok_s, live.tok_s == null && !active ? (decode ?? avgDecode) : avgDecode);
+    show("throughputPrefill", live.prefill_tok_s_mean, prefill ?? avgPrefill);
+    const batchNode = $("throughputBatch");
+    if (batchNode) batchNode.textContent = live.batch_size != null ? Number(live.batch_size).toFixed(2) : "—";
     const note = $("throughputNote");
     if (note) {
-      note.textContent = state === "generating" || state === "reading"
-        ? "实时采样"
-        : "最近值 · 空闲时显示全程均值";
+      note.textContent = active
+        ? `实时聚合吞吐（${live.active_lanes || 0} 路在途合计）`
+        : "空闲 · 解码/预填显示单请求均值";
     }
   }
 
@@ -498,21 +504,42 @@
   const protocolName = (p) => PROTOCOL_NAMES[p] || p || "—";
   const finishName = (f) => FINISH_NAMES[f] || f || "—";
 
-  function renderRequestTotals(t) {
-    if (!t || !t.requests) { $("requestTotals").textContent = ""; return; }
+  function renderRequestTotals(t, live) {
+    if (!t || !t.requests) {
+      const n = (live?.active_requests || []).length;
+      $("requestTotals").textContent = n ? `当前在途 ${n} 个请求；首个请求完成后开始统计均值` : "";
+      return;
+    }
     const since = t.since ? new Date(t.since * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
     const read = (t.prompt_tokens || 0) - (t.reused || 0);
     const pSpeed = t.prompt_ms > 0 && read > 0 ? `，${fmtNum(read / (t.prompt_ms / 1000))} tok/s` : "";
-    const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? `，${fmtNum(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
+    const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? `（单请求均速 ${fmtNum(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s）` : "";
     $("requestTotals").textContent =
-      `自 ${since} 起：${fmtNum(t.requests)} 次请求 · 新读提示 ${fmtNum(read)} tokens${pSpeed}（复用 ${fmtNum(t.reused || 0)}）· ` +
+      `自 ${since} 起：完成 ${fmtNum(t.requests)} 次 · 新读提示 ${fmtNum(read)} tokens${pSpeed}（复用 ${fmtNum(t.reused || 0)}）· ` +
       `输出 ${fmtNum(t.output_tokens || 0)} tokens${oSpeed}`;
   }
 
-  function renderRequests(list, totals) {
+  function renderRequests(list, totals, live) {
     const all = list || [];
-    const shown = state.reqShowAll ? all : all.slice(0, 12);
-    const rows = shown.map((r) => {
+    const inflight = (live?.active_requests || []).slice().sort((a, b) => (b.at || 0) - (a.at || 0));
+    const liveRows = inflight.map((r) => {
+      const time = r.at ? new Date(r.at * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
+      const elapsed = r.at ? Math.max(0, Date.now() / 1000 - r.at) : (r.elapsed_s || 0);
+      const limit = r.max_output_tokens ? ` · 输出上限 ${kfmt(r.max_output_tokens)}` : "";
+      return `<tr class="is-live" title="请求 #${esc(r.id)} 进行中${esc(limit)}">
+        <td data-label="时间">${esc(time)}</td>
+        <td data-label="状态"><span class="tag run">进行中</span></td>
+        <td data-label="通道"><span class="hint">—</span></td>
+        <td data-label="提示词" class="num">—</td>
+        <td data-label="复用" class="num">—</td>
+        <td data-label="输出" class="num">—</td>
+        <td data-label="预填充 t/s" class="num">—</td>
+        <td data-label="解码 t/s" class="num">—</td>
+        <td data-label="首字延迟" class="num">—</td>
+        <td data-label="耗时" class="num">${fmtNum(elapsed, 1)} s</td>
+      </tr>`;
+    }).join("");
+    const doneRows = (state.reqShowAll ? all : all.slice(0, Math.max(0, 12 - inflight.length))).map((r) => {
       const time = r.at ? new Date(r.at * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "—";
       const fresh = Math.max(0, (r.prompt_tokens || 0) - (r.reused_tokens || 0));
       const prefill = fresh > 0 && r.prefill_ms > 0 ? fmtNum(fresh / (r.prefill_ms / 1000)) : "—";
@@ -522,6 +549,7 @@
       return `<tr>
         <td data-label="时间">${esc(time)}</td>
         <td data-label="状态"><span class="tag ${r.finish ? "ok" : ""}">${esc(finishName(r.finish))}</span></td>
+        <td data-label="通道">${r.lane ? `<span class="lane-tag">L${esc(r.lane)}</span>` : "—"}</td>
         <td data-label="提示词" class="num">${fmtNum(r.prompt_tokens || 0)}</td>
         <td data-label="复用" class="num">${fmtNum(r.reused_tokens || 0)}</td>
         <td data-label="输出" class="num">${fmtNum(r.output_tokens || 0)}</td>
@@ -531,12 +559,14 @@
         <td data-label="耗时" class="num">${esc(duration)}</td>
       </tr>`;
     }).join("");
-    $("requestRows").innerHTML = rows || '<tr><td colspan="9" class="hint">日志中暂无已完成的请求</td></tr>';
+    $("requestRows").innerHTML = liveRows + doneRows || '<tr><td colspan="10" class="hint">日志中暂无请求记录</td></tr>';
+    $("reqLiveHint").textContent = inflight.length ? `在途 ${inflight.length} 个` : "";
+    const totalShown = all.length + inflight.length;
     const btn = $("reqAllBtn");
-    btn.hidden = all.length <= 12;
-    btn.textContent = state.reqShowAll ? "收起" : `显示全部 (${all.length})`;
+    btn.hidden = totalShown <= 12;
+    btn.textContent = state.reqShowAll ? "收起" : `显示全部 (${totalShown})`;
     $("reqWrap").classList.toggle("all", state.reqShowAll);
-    renderRequestTotals(totals);
+    renderRequestTotals(totals, live);
   }
 
   async function refreshLog() {
@@ -575,6 +605,8 @@
       "图片输入": h.images ? "开启" : "关闭",
       "张量并行": h.tp != null ? `TP ${h.tp}` : "—",
       "最大并发": h.max_concurrency ?? "—",
+      "GPU 驻留窗口": ov.engine?.ram_kv_window ? `${fmtNum(ov.engine.ram_kv_window)} tokens（超出溢至 RAM-KV）` : null,
+      "排队上限": ov.engine?.max_pending ?? null,
       "模型驻留": (ov.residency || {}).state || "—",
       "接口密钥": h.api_key ? "已设置" : "未设置",
     });
@@ -619,7 +651,11 @@
     if (!ov.upstream_ok || liveState === "error") { mode = "offline"; text = "服务不可达"; }
     else if (offloaded || liveState === "unloaded") { mode = "offloaded"; text = "模型已卸载"; }
     else if (liveState === "reading") { mode = "reading"; text = "读取提示"; }
-    else if (liveState === "generating") { mode = "generating"; text = "生成中"; }
+    else if (liveState === "generating") {
+      mode = "generating";
+      const mc = ov.live?.max_concurrency || 1;
+      text = mc > 1 && (ov.live?.active_lanes || 0) >= 2 ? "双路运行" : "生成中";
+    }
     else if ((ov.live?.queued || 0) > 0) { mode = "queued"; text = "排队中"; }
     pill.dataset.state = mode;
     $("statusText").textContent = text;
@@ -631,51 +667,127 @@
     $("unloadBtn").setAttribute("aria-label", unloadText);
   }
 
+  const REUSE_PATH_NAMES = {
+    append_frontier: "原通道续写",
+    restore_prefix_checkpoint: "前缀检查点恢复",
+    restore_turn_checkpoint: "轮次检查点恢复",
+    restore_response_checkpoint: "回复检查点恢复",
+    full_reset: "全量重算",
+  };
+
   function renderContext(ov) {
     const c = ov.context || {};
     const live = ov.live || {};
-    const ctx = c.max_tokens || 0;
-    const parts = {
-      cached: c.cached || 0,
-      reading: c.reading || 0,
-      answer: c.answering || 0,
+    const maxConc = live.max_concurrency || ov.engine?.max_concurrency || ov.health?.max_concurrency || 1;
+    const multi = maxConc > 1;
+    const ARC = 235.6;
+    const drawArcs = (values, denom) => {
+      const scale = denom > 0 ? 1 : 0;
+      let at = 0;
+      [["ctxSegCached", values[0]], ["ctxSegRead", values[1]], ["ctxSegAnswer", values[2]]].forEach(([id, val], i) => {
+        const node = $(id);
+        const len = scale && val > 0 ? Math.min(ARC, ARC * val / denom) : 0;
+        node.setAttribute("stroke-dasharray", `${len.toFixed(1)} 314.2`);
+        node.setAttribute("stroke-dashoffset", `${(-at).toFixed(1)}`);
+        node.style.opacity = len >= 0.5 ? "1" : "0";
+        at += len;
+      });
     };
+
+    if (multi) {
+      const activeL  = live.active_lanes ?? live.running ?? 0;
+      const prefillL = live.prefill_lanes ?? Math.min(activeL, live.prefilling || 0);
+      const decodeL  = live.decode_lanes ?? Math.max(0, activeL - prefillL);
+      const freeL    = live.free_lanes ?? Math.max(0, maxConc - activeL);
+      const queued   = live.queued || 0;
+      $("ctxCardTitle").textContent = "并发通道占用";
+      $("ctxCardHint").textContent = `最大并发 ${maxConc}`;
+      drawArcs([decodeL, prefillL, 0], maxConc);
+      $("ctxPct").textContent = `${activeL}/${maxConc}`;
+      $("ctxSub").textContent = "通道占用";
+
+      $("ctxKeyCached").className = "ctx-key cached";
+      $("ctxLabelCached").textContent = "解码中";
+      $("ctxLegCached").textContent = `${decodeL} 路`;
+      $("ctxKeyRead").className = "ctx-key reading";
+      $("ctxLabelRead").textContent = "预填充中";
+      $("ctxLegRead").textContent = `${prefillL} 路`;
+      $("ctxKeyAnswer").className = "ctx-key queued";
+      $("ctxLabelAnswer").textContent = "排队等待";
+      $("ctxLegAnswer").textContent = `${fmtNum(queued)} 个`;
+      $("ctxLabelFree").textContent = "空闲通道";
+      $("ctxLegFree").textContent = `${freeL} 路`;
+      $("ctxRowCached").classList.toggle("is-now", decodeL > 0);
+      $("ctxRowRead").classList.toggle("is-now", prefillL > 0);
+      $("ctxRowAnswer").classList.toggle("is-now", queued > 0);
+
+      const lanes = (ov.lanes || []).slice(0, maxConc);
+      $("laneList").hidden = false;
+      $("laneList").innerHTML = lanes.map((ln) => {
+        const ctxTok = (ln.last_prompt_tokens || 0) + (ln.last_output_tokens || 0);
+        const agoSec = ln.last_at ? Math.max(0, Date.now() / 1000 - ln.last_at) : null;
+        const agoText = agoSec == null ? "" : agoSec < 60 ? `${Math.round(agoSec)} 秒前`
+          : agoSec < 3600 ? `${Math.round(agoSec / 60)} 分钟前` : `${(agoSec / 3600).toFixed(1)} 小时前`;
+        const reuse = REUSE_PATH_NAMES[ln.reuse_path] || "已记录";
+        return `<div class="lane-item"><span class="lane-tag">L${esc(ln.index)}</span><div class="lane-meta"><b>${
+          ln.known ? `上次上下文 ${kfmt(ctxTok)} tok` : "暂无完成记录"
+        }</b><small>${ln.known ? `${esc(reuse)} · ${esc(agoText)}完成` : "完成请求后更新"}</small></div></div>`;
+      }).join("");
+
+      const maxPending = ov.engine?.max_pending;
+      const ramKvGb = ov.engine?.ram_kv_budget_bytes ? Math.round(ov.engine.ram_kv_budget_bytes / 1e9) : 0;
+      $("ctxNote").textContent = queued > 0
+        ? `排队 ${queued} 个${maxPending ? `（上限 ${maxPending}）` : ""}。同会话优先回原通道复用前缀，因此有空闲通道时也可能排队。`
+        : `圆环按 ${maxConc} 路调度槽位统计；L1/L2 为该通道最近一次完成请求的上下文规模。超出 GPU 驻留窗口的部分由 RAM-KV${ramKvGb ? `（预算 ${ramKvGb} GB）` : ""}承载。`;
+      return;
+    }
+
+    $("ctxCardTitle").textContent = "上下文填充";
+    $("ctxCardHint").textContent = "最近一次请求";
+    $("laneList").hidden = true;
+    const ctx = c.max_tokens || 0;
+    const parts = { cached: c.cached || 0, reading: c.reading || 0, answer: c.answering || 0 };
     const used = parts.cached + parts.reading + parts.answer;
     const scale = ctx > 0 && used > ctx ? ctx / used : 1;
-    const ARC = 235.6;
-    let at = 0;
-    for (const [key, id] of [["cached", "ctxSegCached"], ["reading", "ctxSegRead"], ["answer", "ctxSegAnswer"]]) {
-      const node = $(id);
-      const len = ctx ? ARC * parts[key] * scale / ctx : 0;
-      node.setAttribute("stroke-dasharray", `${len.toFixed(1)} 314.2`);
-      node.setAttribute("stroke-dashoffset", `${(-at).toFixed(1)}`);
-      node.style.opacity = len >= 1 ? "1" : "0";
-      at += len;
-    }
-    // C++ 聚合层返回未取整的浮点百分比，这里统一格式化避免长尾小数。
+    drawArcs([parts.cached * scale, parts.reading * scale, parts.answer * scale], ctx);
     $("ctxPct").textContent = c.pct != null ? `${Number(c.pct).toFixed(1)}%` : "—";
     $("ctxSub").textContent = ctx ? `${kfmt(used)} / ${kfmt(ctx)}` : "—";
-    const legs = { cached: "ctxLegCached", reading: "ctxLegRead", answer: "ctxLegAnswer", free: "ctxLegFree" };
-    for (const [key, id] of Object.entries(legs)) {
-      $(id).textContent = ctx || key !== "free" ? kfmt(c.free != null && key === "free" ? c.free : parts[key]) : "—";
-    }
-    for (const [key, id] of [["reading", "ctxRowRead"], ["answer", "ctxRowAnswer"]]) {
-      $(id).classList.toggle("is-now", live.state === key);
-    }
+    $("ctxKeyCached").className = "ctx-key cached";
+    $("ctxLabelCached").textContent = "已缓存";
+    $("ctxKeyRead").className = "ctx-key reading";
+    $("ctxLabelRead").textContent = "读取中";
+    $("ctxKeyAnswer").className = "ctx-key answer";
+    $("ctxLabelAnswer").textContent = "回答";
+    $("ctxLabelFree").textContent = "空闲";
+    $("ctxLegCached").textContent = kfmt(parts.cached);
+    $("ctxLegRead").textContent = kfmt(parts.reading);
+    $("ctxLegAnswer").textContent = kfmt(parts.answer);
+    $("ctxLegFree").textContent = c.free != null ? kfmt(c.free) : "—";
+    $("ctxRowCached").classList.remove("is-now");
+    $("ctxRowRead").classList.toggle("is-now", live.state === "reading");
+    $("ctxRowAnswer").classList.toggle("is-now", false);
     $("ctxNote").textContent = (live.queued || 0) > 0
-      ? `排队 ${fmtNum(live.queued)} 个请求；分段显示的是最近一次请求。`
-      : "按最近一次请求的提示缓存 / 回答长度与上下文上限计算。";
+      ? `排队 ${fmtNum(live.queued)} 个请求；分段显示的是最近一次完成请求。`
+      : "按最近一次完成请求的提示 / 回答长度与上下文上限计算。";
   }
 
   function renderResourceBars(ov) {
     const m = ov.machine || {};
+    const ramWin = ov.engine?.ram_kv_window || 0;
+    const maxCtx = ov.engine?.max_context || 0;
+    $("kvWinGroup").hidden = !(ramWin > 0 && maxCtx > 0);
+    if (ramWin > 0 && maxCtx > 0) {
+      $("kvWinText").textContent = `${kfmt(ramWin)} / 上限 ${kfmt(maxCtx)}`;
+      $("kvWinBar").style.width = `${Math.min(100, ramWin / maxCtx * 100)}%`;
+    }
     // 前缀缓存预算：ninfer 用 host KV 预算缓存提示前缀，进度条显示累计复用占比。
     const cache = ov.conversation_cache || {};
     const budget = cache.budget_tokens || 0;
     const reusedPct = cache.prompt_tokens
       ? Math.min(100, (cache.reused_tokens || 0) / cache.prompt_tokens * 100) : 0;
+    $("slotsLabel").textContent = "主机前缀缓存";
     $("slotsText").textContent = budget
-      ? `${kfmt(budget)} tokens · 复用 ${fmtNum(reusedPct, 1)}%`
+      ? `${kfmt(budget)} tok · 复用 ${fmtNum(reusedPct, 1)}%`
       : "未启用";
     $("slotsBar").style.width = `${reusedPct}%`;
     const ram = m.ram || {};
@@ -719,29 +831,52 @@
   function renderMonitor(ov) {
     const live = ov.live || {};
     const mode = live.state || $("statusPill").dataset.state || "idle";
+    const maxConc = live.max_concurrency || ov.engine?.max_concurrency || 1;
+    const activeL  = live.active_lanes ?? live.running ?? 0;
+    const prefillL = live.prefill_lanes ?? Math.min(activeL, live.prefilling || 0);
+    const decodeL  = live.decode_lanes ?? Math.max(0, activeL - prefillL);
+    const queued   = live.queued || 0;
     const stateText = {
       idle: "等待请求", unloaded: "模型已卸载", reading: "正在读取提示词",
       generating: "正在生成回答", queued: "请求排队中", error: "服务不可达",
     };
     const active = new Set([mode]);
-    if ((live.queued || 0) > 0) active.add("queued");
-    if (mode === "generating" && (live.prefilling || 0) > 0) active.add("reading");
+    if (queued > 0) active.add("queued");
+    if (prefillL > 0 && mode !== "reading") active.add("reading");
+    if (maxConc > 1 && decodeL >= 2) active.add("parallel");
+    const parallelBadge = document.querySelector('#stateBadges .badge[data-s="parallel"]');
+    if (parallelBadge) parallelBadge.textContent = maxConc === 2 ? "双路并行" : `${maxConc} 路并行`;
     document.querySelectorAll("#stateBadges .badge").forEach((b) =>
       b.classList.toggle("on", active.has(b.dataset.s)));
-    $("stateLabel").textContent = stateText[mode] || "—";
-    $("stateDetail").textContent = `运行 ${live.running ?? "—"} · 预填充 ${live.prefilling ?? "—"} · 排队 ${live.queued ?? "—"}`;
+
+    let label = stateText[mode] || "—";
+    if (mode !== "unloaded" && mode !== "error" && ov.upstream_ok !== false) {
+      if (activeL === 0) label = queued > 0 ? "请求排队中" : "空闲 · 等待请求";
+      else if (maxConc > 1) {
+        if (decodeL >= 2) label = queued > 0 ? "双路满载 · 有排队" : "双路并行生成中";
+        else if (decodeL === 1 && prefillL > 0) label = queued > 0 ? "生成+预填 · 有排队" : "生成与预填并行";
+        else if (decodeL >= 1) label = queued > 0 ? "单路生成 · 有排队" : `单路生成中（${activeL}/${maxConc}）`;
+        else label = queued > 0 ? "正在预填充 · 有排队" : "正在预填充提示词";
+      } else if (queued > 0) label = `${label} · 有排队`;
+    }
+    $("stateLabel").textContent = label;
+    $("stateDetail").textContent = `通道 ${activeL}/${maxConc} · 解码 ${decodeL} · 预填 ${prefillL} · 排队 ${queued}`;
+
     const last = ov.requests?.[0] || {};
-    $("stateHint").textContent = mode === "generating"
-      ? `${fmtNum(last.decode_tps ?? live.tok_s, 1)} tok/s`
-      : last.id ? `最近请求 #${esc(last.id)}` : "";
-    let pct = mode === "idle" ? 100 : 4;
-    if (mode === "reading" && live.prompt_total) pct = Math.round(live.prompt_read / live.prompt_total * 100);
-    else if (mode === "generating") pct = ov.context?.pct || 72;
-    $("stateBar").style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    const hintParts = [];
+    if (live.tok_s != null && decodeL > 0) hintParts.push(`聚合 ${fmtNum(live.tok_s, 1)} tok/s`);
+    if (live.prefill_tok_s_mean != null && prefillL > 0) hintParts.push(`预填 ${fmtNum(live.prefill_tok_s_mean, 0)} tok/s`);
+    if (live.batch_size != null && activeL > 0) hintParts.push(`批均 ${Number(live.batch_size).toFixed(2)}`);
+    $("stateHint").textContent = hintParts.length ? hintParts.join(" · ")
+      : last.id ? `最近完成 #${esc(last.id)}${last.decode_tps ? ` · ${fmtNum(last.decode_tps, 1)} tok/s` : ""}` : "";
+
+    // 进度条表示通道占用率，不再拿最后一个已完成请求的上下文长度冒充进度。
+    $("stateBar").style.width = `${Math.max(0, Math.min(100, activeL / maxConc * 100))}%`;
+    $("stateBar").parentElement.dataset.tone = queued > 0 ? "warn" : "";
 
     renderMetrics(ov);
     renderChart(ov.series);
-    renderRequests(ov.requests, ov.totals);
+    renderRequests(ov.requests, ov.totals, live);
     renderContext(ov);
     renderResourceBars(ov);
     renderConversationCache(ov);
@@ -935,7 +1070,7 @@
 
     $("reqAllBtn").addEventListener("click", () => {
       state.reqShowAll = !state.reqShowAll;
-      if (state.overview) renderRequests(state.overview.requests, state.overview.totals);
+      if (state.overview) renderRequests(state.overview.requests, state.overview.totals, state.overview.live);
     });
     $("aboutApiKey").addEventListener("input", () => {
       state.settings.apiKey = $("aboutApiKey").value;
