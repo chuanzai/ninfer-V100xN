@@ -255,6 +255,11 @@ public:
         return published_stats_;
     }
 
+    [[nodiscard]] std::vector<ninfer::LaneRuntimeStats> lane_stats() const {
+        std::lock_guard lock(stats_mutex_);
+        return published_lanes_;
+    }
+
     void reset_memory_peaks() noexcept {
         try {
             std::scoped_lock lock(execution_mutex_);
@@ -323,10 +328,6 @@ private:
         published_lanes_ = std::move(lanes);
     }
 
-    [[nodiscard]] std::vector<ninfer::LaneRuntimeStats> lane_stats() const {
-        std::lock_guard lock(stats_mutex_);
-        return published_lanes_;
-    }
 
     GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
                                       const CancellationView& cancellation) {
