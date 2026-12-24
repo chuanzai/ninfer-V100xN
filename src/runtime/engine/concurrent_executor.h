@@ -590,6 +590,7 @@ private:
         }
         request->generated.push_back(token);
         instance_.program->resolve_prefill_lane(lane, decision.finished());
+        invalidate_lane_plans(lane);
         try {
             request->budget->commit(1);
             auto published = request->output.commit_preview();
@@ -626,7 +627,17 @@ private:
         complete_error(request, std::move(error));
     }
 
-    void invalidate_lane_plans(std::uint32_t lane) noexcept { ++lane_plan_versions_[lane]; }
+    // Prefix state is shared across lanes: any lane's admission, prefill,
+    // resolution or eviction can change what another lane may reuse, so one
+    // change invalidates every cached per-lane plan.
+    void invalidate_lane_plans(std::uint32_t lane) noexcept {
+        if constexpr (requires(const Plan& p) { p.prefix_source_lane; }) {
+            const auto epoch = ++plan_epoch_;
+            lane_plan_versions_.fill(epoch);
+        } else {
+            ++lane_plan_versions_[lane];
+        }
+    }
 
     void remove_completed_slot(std::uint32_t lane) {
         slots_[lane].reset();
@@ -789,6 +800,7 @@ private:
             throw std::logic_error("staged prefill lane has invalid request state");
         }
         const PrefillStepResult step  = instance_.program->advance_prefill_lane(lane);
+        invalidate_lane_plans(lane);
         const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
         resolve_prefill_step(request, step, cancel_at_boundary);
         publish_runtime_stats();
@@ -839,13 +851,25 @@ private:
         std::optional<LaneChoice> selected;
         std::uint32_t selected_reuse = 0;
         std::uint32_t selected_retained = 0;
+        bool selected_native = false;
+        // A lane whose plan already owns the reusable prefix avoids a
+        // cross-lane KV import; prefer it on an equal reuse frontier.
+        const auto native_prefix = [&](const Plan& plan, std::uint32_t lane) -> bool {
+            if constexpr (requires(const Plan& p) { p.prefix_source_lane; }) {
+                return plan.prefix_source_lane == 0xffffffffu || plan.prefix_source_lane == lane;
+            } else {
+                return true;
+            }
+        };
         // Reuse decides the lane outright. On a reuse tie the request must not silently
         // overwrite whichever lane happens to have the lower index: prefer the lane holding
         // the least retained state, so an unrelated short request lands beside a long-lived
         // conversation instead of evicting it from its lane.
-        const auto improves = [&](std::uint32_t reuse, std::uint32_t retained) {
-            return !selected || reuse > selected_reuse ||
-                   (reuse == selected_reuse && retained < selected_retained);
+        const auto improves = [&](std::uint32_t reuse, std::uint32_t retained, bool native) {
+            if (!selected) { return true; }
+            if (reuse != selected_reuse) { return reuse > selected_reuse; }
+            if (native != selected_native) { return native; }
+            return retained < selected_retained;
         };
         const auto retained_frontier = [&](std::uint32_t lane) {
             return instance_.program->retained_frontier_lane(lane);
@@ -874,10 +898,11 @@ private:
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
             if (best_reuse != 0 && reuse != best_reuse) { continue; }
             if (instance_.program->can_admit_lane(lane, plan) &&
-                improves(reuse, retained_frontier(lane))) {
+                improves(reuse, retained_frontier(lane), native_prefix(plan, lane))) {
                 selected           = LaneChoice{.lane = lane};
                 selected_reuse     = reuse;
                 selected_retained  = retained_frontier(lane);
+                selected_native    = native_prefix(plan, lane);
             }
         }
         if (selected) { return selected; }
@@ -889,10 +914,11 @@ private:
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
             if (best_reuse != 0 && reuse != best_reuse) { continue; }
             if (instance_.program->can_admit_lane_after_retained_eviction(lane, plan) &&
-                improves(reuse, retained_frontier(lane))) {
+                improves(reuse, retained_frontier(lane), native_prefix(plan, lane))) {
                 selected           = LaneChoice{.lane = lane, .evict_retained = true};
                 selected_reuse     = reuse;
                 selected_retained  = retained_frontier(lane);
+                selected_native    = native_prefix(plan, lane);
             }
         }
         return selected;
@@ -1481,6 +1507,7 @@ private:
     std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};
     std::optional<std::uint32_t> prefill_lane_;
     std::array<std::uint64_t, kMaximumConcurrency> lane_plan_versions_{};
+    std::uint64_t plan_epoch_ = 0;
     std::optional<AdmissionProtection> protection_;
     std::uint64_t next_protection_epoch_ = 1;
     RuntimeStats cumulative_stats_;

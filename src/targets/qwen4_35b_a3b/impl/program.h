@@ -11,6 +11,11 @@ namespace ninfer::targets::qwen4_35b_a3b {
 struct RequestPlan {
     runtime::RequestPlanSummary description;
     runtime::ResolvedExecutionOptions execution;
+    // Cross-lane prefix reuse: when prefix_source_lane names another lane, the
+    // request restores its prefix from that lane's retained path (branch < 0)
+    // or archived branch (branch >= 0). UINT32_MAX means no cross-lane source.
+    std::uint32_t prefix_source_lane = 0xffffffffu;
+    std::int32_t prefix_source_branch = -1;
     const runtime::RequestPlanSummary& summary()const noexcept{return description;}
 };
 // Lane selection refines the reusable prefix and remaining service quanta.

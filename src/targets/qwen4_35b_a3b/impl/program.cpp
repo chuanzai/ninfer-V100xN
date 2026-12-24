@@ -310,6 +310,30 @@ public:
         }
         return best;
     }
+    void materialize_edges(std::vector<PrefixCheckpoint>& path,std::size_t through){
+        int begin=0;
+        for(auto& node:path){
+            if(node.frontier>through)break;
+            if(!node.edge)node.edge=std::make_shared<const std::vector<std::byte>>(
+                decoder.archive_prefix(begin,node.frontier));
+            begin=node.frontier;
+        }
+    }
+    // Archive the lane's current retained path as a reusable branch. Restoring
+    // a sibling must never write into an archived image or reuse unrelated KV.
+    void archive_current_prefix(){
+        const auto budget=options.prefix_cache_tokens/options.max_concurrency;
+        const auto pages=[](std::size_t n){return (n+63)/64*64;};
+        if(checkpoints.empty() || retained_ids.empty() || pages(retained_ids.size())>budget)return;
+        auto tokens=pages(retained_ids.size()),states=checkpoints.size();
+        for(const auto& branch:branches){tokens+=pages(branch.ids.size());states+=branch.path.size();}
+        while(!branches.empty() && (tokens>budget || states>prefix_image_limit)){
+            tokens-=pages(branches.front().ids.size());states-=branches.front().path.size();
+            branches.erase(branches.begin());
+        }
+        materialize_edges(checkpoints,retained_ids.size());
+        branches.push_back({retained_ids,retained_identity,checkpoints});
+    }
     void fork_prefix(const PreparedPrompt& next,const runtime::ResolvedExecutionOptions& exec,std::size_t reuse){
         // Save the selected path before FIFO eviction. Restoring a sibling
         // must never write into an archived image or reuse unrelated KV.
@@ -323,24 +347,7 @@ public:
             }
             if(selected.empty())throw std::logic_error("missing historical prefix");
         }
-        const auto budget=options.prefix_cache_tokens/options.max_concurrency;
-        const auto pages=[](std::size_t n){return (n+63)/64*64;};
-        if(!checkpoints.empty() && (!selected.empty() || reuse<retained_ids.size()) &&
-           pages(retained_ids.size())<=budget && !retained_ids.empty()){
-            auto tokens=pages(retained_ids.size()),states=checkpoints.size();
-            for(const auto& branch:branches){tokens+=pages(branch.ids.size());states+=branch.path.size();}
-            while(!branches.empty() && (tokens>budget || states>prefix_image_limit)){
-                tokens-=pages(branches.front().ids.size());states-=branches.front().path.size();
-                branches.erase(branches.begin());
-            }
-            int begin=0;
-            for(auto& node:checkpoints){
-                if(!node.edge)node.edge=std::make_shared<const std::vector<std::byte>>(
-                    decoder.archive_prefix(begin,node.frontier));
-                begin=node.frontier;
-            }
-            branches.push_back({retained_ids,retained_identity,checkpoints});
-        }
+        if(!selected.empty() || reuse<retained_ids.size())archive_current_prefix();
         if(!selected.empty()){
             checkpoints=std::move(selected);
             retained_prefix_end=0;
@@ -663,7 +670,51 @@ RequestPlan Program::plan_request_for_lane(std::uint32_t lane,const PreparedProm
     if(lane>=lanes_.size())throw std::invalid_argument("invalid Qwen4 request lane");
     auto plan=base;
     auto& summary=plan.description;
-    summary.reusable_prompt_tokens=static_cast<std::uint32_t>(lanes_[lane]->prefix_match(prompt,base.execution));
+    // The prefix cache is shared across lanes: every lane may match the
+    // retained path or an archived branch of any lane. The destination lane's
+    // own prefix wins ties so steady-state traffic stays on its lane; an
+    // already-archived branch wins ties over a live path that needs its KV
+    // edges materialized before the cross-lane restore.
+    std::size_t best=0;
+    std::uint32_t best_lane=0xffffffffu;
+    std::int32_t best_branch=-1;
+    const auto consider=[&](std::uint32_t source,std::int32_t branch,std::size_t frontier){
+        if(!frontier)return;
+        if(frontier>best){
+            best=frontier;best_lane=source;best_branch=branch;return;
+        }
+        if(frontier<best)return;
+        const bool own=source==lane,best_own=best_lane==lane;
+        if(own!=best_own){
+            if(own){best_lane=source;best_branch=branch;}
+            return;
+        }
+        const bool archived=branch>=0,best_archived=best_branch>=0;
+        if(archived!=best_archived){
+            if(archived){best_lane=source;best_branch=branch;}
+            return;
+        }
+        if(source<best_lane || (source==best_lane && branch<best_branch)){
+            best_lane=source;best_branch=branch;
+        }
+    };
+    if(base.execution.allow_prefix_reuse && prompt.reusable_prefix){
+        for(std::uint32_t source=0;source<lanes_.size();++source){
+            auto& state=*lanes_[source];
+            consider(source,-1,state.match_path(prompt,base.execution,
+                state.retained_ids,state.retained_identity,state.checkpoints));
+            for(std::int32_t index=0;index<static_cast<std::int32_t>(state.branches.size());++index){
+                const auto& branch=state.branches[index];
+                consider(source,index,state.match_path(prompt,base.execution,
+                    branch.ids,branch.identity,branch.path));
+            }
+        }
+    }
+    summary.reusable_prompt_tokens=static_cast<std::uint32_t>(best);
+    if(best && best_lane!=lane){
+        plan.prefix_source_lane=best_lane;
+        plan.prefix_source_branch=best_branch;
+    }
     const auto chunk=lanes_[0]->options.prefill_chunk;
     const auto suffix=summary.prompt_tokens-summary.reusable_prompt_tokens;
     summary.service_work_quanta=std::max(1U,(suffix+chunk-1)/chunk)+
@@ -682,9 +733,42 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
     double vision_seconds=0.0;
     p.retained_prefix_end=p.retained_ids.size();
     const bool cacheable=plan.execution.allow_prefix_reuse && prompt.reusable_prefix;
-    // A new live frame replaces the active frontier. Do not serialize
-    // unrelated active KV to host before starting its prefill.
-    if(prompt.visual_preread && !reuse && cacheable){
+    if(cacheable){
+        p.prefix_image_bytes=p.decoder.prefix_checkpoint_bytes();
+        p.prefix_image_limit=prefix_state_budget/(p.prefix_image_bytes+(p.draft?DFlash::prefix_bytes:0));
+    }
+    const bool cross=reuse && plan.prefix_source_lane!=0xffffffffu && plan.prefix_source_lane!=lane;
+    if(cross){
+        if(!cacheable || plan.prefix_source_lane>=lanes_.size())
+            throw std::logic_error("invalid Qwen4 cross-lane prefix plan");
+        auto& source=*lanes_[plan.prefix_source_lane];
+        std::vector<PrefixCheckpoint> imported;
+        if(plan.prefix_source_branch<0){
+            if(source.match_path(prompt,plan.execution,source.retained_ids,source.retained_identity,source.checkpoints)!=reuse)
+                throw std::logic_error("Qwen4 cross-lane prefix source is unavailable");
+            source.materialize_edges(source.checkpoints,reuse);
+            imported=source.checkpoints;
+        }else{
+            if(static_cast<std::size_t>(plan.prefix_source_branch)>=source.branches.size())
+                throw std::logic_error("Qwen4 cross-lane prefix branch is unavailable");
+            auto& branch=source.branches[plan.prefix_source_branch];
+            if(source.match_path(prompt,plan.execution,branch.ids,branch.identity,branch.path)!=reuse)
+                throw std::logic_error("Qwen4 cross-lane prefix branch is unavailable");
+            imported=branch.path;
+            for(const auto& node:imported){
+                if(node.frontier>reuse)break;
+                if(!node.edge)throw std::logic_error("Qwen4 archived prefix branch has no KV edge");
+            }
+        }
+        // Keep the destination lane's own retained path reusable before
+        // replacing it with the imported source path.
+        p.archive_current_prefix();
+        p.checkpoints=std::move(imported);
+        p.retained_prefix_end=0;
+        p.replay_edges=true;
+    }else if(prompt.visual_preread && !reuse && cacheable){
+        // A new live frame replaces the active frontier. Do not serialize
+        // unrelated active KV to host before starting its prefill.
         p.join_archive();
         p.retained_ids.clear();p.retained_identity={};p.checkpoints.clear();
         p.replay_edges=false;
@@ -736,11 +820,8 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
         reuse==p.retained_ids.size() && reuse<p.prompt.ids.size() &&
         p.plan.execution.requested_output_tokens==1 &&
         p.match_path(p.prompt,p.plan.execution,p.retained_ids,p.retained_identity,p.checkpoints)==reuse;
-    p.capture_prefix=cacheable && !transient_frame;
+    p.capture_prefix=cacheable && !transient_frame && p.prefix_image_limit!=0;
     if(p.capture_prefix){
-        p.prefix_image_bytes=p.decoder.prefix_checkpoint_bytes();
-        p.prefix_image_limit=prefix_state_budget/lanes_.size()/(p.prefix_image_bytes+(p.draft?DFlash::prefix_bytes:0));
-        p.capture_prefix=p.prefix_image_limit!=0;
         const auto intervals=std::max<std::size_t>(1,p.prefix_image_limit-unsigned(p.prefix_image_limit!=0));
         const auto span=(p.prompt.ids.size()+intervals-1)/intervals;
         const auto chunk=p.options.prefill_chunk;
