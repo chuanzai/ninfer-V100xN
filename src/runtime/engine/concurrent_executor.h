@@ -850,31 +850,15 @@ private:
         const auto retained_frontier = [&](std::uint32_t lane) {
             return instance_.program->retained_frontier_lane(lane);
         };
-        // A short request with no shared prefix must not full-reset a long-lived resident
-        // conversation just because that lane is the only idle one. Wait for a busy lane
-        // to finish instead; the scheduler's protection/backfill path retries this head.
-        std::uint32_t busy_lanes = 0;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] != nullptr) { ++busy_lanes; }
-        }
-        constexpr std::uint32_t kProtectedRetainedTokens = 16384;
-        constexpr std::uint32_t kMismatchPrefixTokens    = 2048;
-        const auto displaces_long_conversation = [&](const Plan& plan, std::uint32_t reuse,
-                                                     std::uint32_t retained) {
-            if (busy_lanes == 0 || reuse != 0 || retained < kProtectedRetainedTokens) {
-                return false;
-            }
-            const RequestPlanSummary& summary = plan.summary();
-            return summary.resident_common_prefix_tokens < kMismatchPrefixTokens &&
-                   summary.prompt_tokens < retained / 2U;
-        };
+        // Short requests may take an idle lane even if that lane holds retained state
+        // from a previous conversation: waiting behind a busy lane hurts latency more
+        // than evicting a state that can be restored from the host prefix cache.
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] != nullptr) { continue; }
             ensure_lane_plan(request, lane);
             const Plan& plan          = *request->lane_plans[lane];
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
             if (instance_.program->can_admit_lane(lane, plan) &&
-                !displaces_long_conversation(plan, reuse, retained_frontier(lane)) &&
                 improves(reuse, retained_frontier(lane))) {
                 selected           = LaneChoice{.lane = lane};
                 selected_reuse     = reuse;
@@ -889,7 +873,6 @@ private:
             const Plan& plan          = *request->lane_plans[lane];
             const std::uint32_t reuse = plan.summary().reusable_prompt_tokens;
             if (instance_.program->can_admit_lane_after_retained_eviction(lane, plan) &&
-                !displaces_long_conversation(plan, reuse, retained_frontier(lane)) &&
                 improves(reuse, retained_frontier(lane))) {
                 selected           = LaneChoice{.lane = lane, .evict_retained = true};
                 selected_reuse     = reuse;
