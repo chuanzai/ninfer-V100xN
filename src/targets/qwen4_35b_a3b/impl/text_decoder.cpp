@@ -700,17 +700,24 @@ public:
     bool indexed_media(bool media)const noexcept{
         return media && long_df2_ && !mtp_ && ranks_==4 && rank_[1].weights.vision.has_value();
     }
-    void reset_request_profile(std::size_t prompt_tokens,bool greedy_without_logits,bool media){
+    void reset_request_profile(std::size_t prompt_tokens,bool greedy_without_logits,bool media,
+                               bool sampling_fast=false){
+        // Sampling can share the greedy MTP4 request profile: proposals stay
+        // one-hot draft tokens and speculative_accept_drafts applies exact
+        // rejection sampling against the verified target logits. Keep the
+        // bounded TP4 head strictly greedy and honor profile overrides from
+        // logits-capture or direct decoder callers via sampling_fast.
+        const bool fast_profile=greedy_without_logits || sampling_fast;
         bound_head_request_=greedy_without_logits && ranks_==4 && rank_[0].weights.head_bound_index.has_value();
         hcx_request_=hcx_enabled_ && !indexed_media(media) && prompt_tokens>0 && prompt_tokens<=Config::hcx_maximum_prompt;
-        long_mtp4_request_=long_mtp4_ && greedy_without_logits &&
+        long_mtp4_request_=long_mtp4_ && fast_profile &&
             prompt_tokens>Config::hcx_maximum_prompt && prompt_tokens<=static_cast<std::size_t>(capacity_);
         hcx_prefill_frontier_=(long_mtp4_request_ || long_df2_)?static_cast<int>(prompt_tokens):0;
         // All complete groups in an eligible prefill fit the sparse selector.
         dense_request_=short_dense_attention_ && !indexed_media(media) && prompt_tokens>0 &&
             prompt_tokens<=4*ops::kGqaSelectedCompleteGroups+3;
-        early_verify_request_=early_verify_ && dense_request_ && greedy_without_logits;
-        tp2_aligned_draft_request_=tp2_aligned_draft_ && hcx_request_ && greedy_without_logits;
+        early_verify_request_=early_verify_ && dense_request_ && fast_profile;
+        tp2_aligned_draft_request_=tp2_aligned_draft_ && hcx_request_ && fast_profile;
         aligned_seed_request_=false;
         aligned_logits_=false;
         proposal_history_base_=0;
@@ -721,12 +728,13 @@ public:
             std::atomic_ref<unsigned>(*width_host_).store(0,std::memory_order_relaxed);
         }
     }
-    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false,bool media=false){
+    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false,bool media=false,
+               bool sampling_fast=false){
         resident_prefix_image_=nullptr;resident_prefix_frontier_=0;
         sync();pending_=0;pending_gdn_record_=false;external_feature_tokens_=0;
         ram_rank_frontier_=-1;ram_window_pages_=0;
         vision_active_=false;
-        reset_request_profile(prompt_tokens,greedy_without_logits,media);
+        reset_request_profile(prompt_tokens,greedy_without_logits,media,sampling_fast);
         for(int r=0;r<ranks_;++r){
             set(r);auto& state=rank_[r];auto& b=state.b;const auto stream=execution_.dev[r]->stream;
             CUDA_CHECK(cudaMemsetAsync(state.storage->base(),0,state.reset_bytes,stream));
@@ -1068,14 +1076,15 @@ public:
         retain_prefix_gdn(identity?identity:image.data());
     }
     void restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,
-                                   std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media){
+                                   std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media,
+                                   bool sampling_fast=false){
         if(frontier<1 || frontier>static_cast<int>(prompt.size()) || image.size()!=prefix_checkpoint_bytes())
             throw std::logic_error("invalid Qwen4 prefix checkpoint");
         sync();
         const bool resident=resident_prefix_image_==image.data() && resident_prefix_frontier_==frontier;
         pending_=0;pending_gdn_record_=false;frontier_=0;mtp_frontier_=0;
         draft_checkpoint_=-1;last_main_width_=1;active_gdn_slot_=0;next_gdn_base_=1;
-        reset_request_profile(prompt.size(),greedy_without_logits,media);
+        reset_request_profile(prompt.size(),greedy_without_logits,media,sampling_fast);
         if(optimized_proposals_)set_proposal_vocabulary(prompt);
         std::size_t offset=prefix_logits_bytes()*(mtp_?2:1);
         for(int r=0;r<ranks_;++r){
@@ -3448,7 +3457,7 @@ TextDecoder::TextDecoder(std::span<const ModelView> weights,ExecutionContext& ex
                                  short_dense_attention,overlap_short_verifier,early_verify,hcx_w16,mtp_draft_dense_attention,
                                  mtp_target_dense_attention,long_mtp4,vision_max_tokens,ram_kv,vision_max_item_tokens,cpu_vision,dflash_resources,shared?shared->impl_.get():nullptr,long_df2,mtp_batch)){impl_->row_prefill_=row_prefill;}
 TextDecoder::~TextDecoder()=default;
-void TextDecoder::reset(std::size_t prompt_tokens,bool greedy_without_logits,bool media){impl_->reset(prompt_tokens,greedy_without_logits,media);}
+void TextDecoder::reset(std::size_t prompt_tokens,bool greedy_without_logits,bool media,bool sampling_fast){impl_->reset(prompt_tokens,greedy_without_logits,media,sampling_fast);}
 void TextDecoder::set_vision(const PreparedPrompt& prompt,std::size_t cached_tokens){impl_->set_vision(prompt,cached_tokens);}
 bool TextDecoder::prefix_prefill_compatible(std::size_t a,std::size_t b,bool media)const noexcept{
     return impl_->prefix_prefill_compatible(a,b,media);
@@ -3483,8 +3492,9 @@ void TextDecoder::replay_prefix(int begin,int end,std::span<const std::byte> dat
 }
 void TextDecoder::save_prefix_checkpoint(std::span<std::byte> image,const std::byte* identity){impl_->save_prefix_checkpoint(image,identity);}
 void TextDecoder::restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,
-                                            std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media){
-    impl_->restore_prefix_checkpoint(frontier,image,prompt,greedy_without_logits,media);
+                                            std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media,
+                                            bool sampling_fast){
+    impl_->restore_prefix_checkpoint(frontier,image,prompt,greedy_without_logits,media,sampling_fast);
 }
 void TextDecoder::restore_prefix_draft(std::span<const std::byte> image){impl_->restore_prefix_draft(image);}
 void TextDecoder::set_proposal_vocabulary(std::span<const std::int32_t> ids){impl_->set_proposal_vocabulary(ids);}

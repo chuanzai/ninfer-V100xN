@@ -269,20 +269,26 @@ public:
             accepted_drafts=accepted;capture(accepted);return;
         }
         auto logits=gathered();primary();config();const int length=frontier;
+        // A bonus-omitting MTP4 verifier has width columns for `width-1`
+        // drafts plus its final bonus column; never claim more drafts than
+        // the gathered target logits can verify.
+        const int verified=std::min(count,static_cast<int>(target.size())-1);
+        if(verified<1 || logits.ne[1]!=verified+1)
+            throw std::logic_error("Qwen4 sampler requires one more target column than verified drafts");
         CUDA_CHECK(cudaMemcpyAsync(b.target.data,target.data(),target.size()*4,cudaMemcpyHostToDevice,stream()));
         CUDA_CHECK(cudaMemcpyAsync(b.drafts.data,proposed.data(),proposed.size()*4,cudaMemcpyHostToDevice,stream()));
-        CUDA_CHECK(cudaMemcpyAsync(b.extent.data,&count,4,cudaMemcpyHostToDevice,stream()));
+        CUDA_CHECK(cudaMemcpyAsync(b.extent.data,&verified,4,cudaMemcpyHostToDevice,stream()));
         CUDA_CHECK(cudaMemcpyAsync(b.length.data,&length,4,cudaMemcpyHostToDevice,stream()));
         CUDA_CHECK(cudaMemcpyAsync(b.anchor.data,&anchor,4,cudaMemcpyHostToDevice,stream()));
-        auto target_view=matrix(b.target,count+1,1),draft_view=matrix(b.drafts,count,1),out=matrix(b.licensed,count+1,1);
+        auto target_view=matrix(b.target,verified+1,1),draft_view=matrix(b.drafts,verified,1),out=matrix(b.licensed,verified+1,1);
         ops::speculative_accept_drafts(target_view,logits,draft_view,b.extent,b.length,b.anchor,out,b.licensed_count,b.accepted,
             Config::vocabulary,static_cast<const ops::SamplingConfig*>(b.config.data),*workspace,stream());
         std::array<TokenId,8> ids{};int produced=0;
-        CUDA_CHECK(cudaMemcpyAsync(ids.data(),out.data,(count+1)*4,cudaMemcpyDeviceToHost,stream()));
+        CUDA_CHECK(cudaMemcpyAsync(ids.data(),out.data,(verified+1)*4,cudaMemcpyDeviceToHost,stream()));
         CUDA_CHECK(cudaMemcpyAsync(&produced,b.licensed_count.data,4,cudaMemcpyDeviceToHost,stream()));
         CUDA_CHECK(cudaMemcpyAsync(&accepted_drafts,b.accepted.data,4,cudaMemcpyDeviceToHost,stream()));
         decoder.synchronize();
-        if(produced<1 || produced>count+1 || accepted_drafts!=produced-1)throw std::logic_error("Qwen4 sampler returned an invalid licensed prefix");
+        if(produced<1 || produced>verified+1 || accepted_drafts!=produced-1)throw std::logic_error("Qwen4 sampler returned an invalid licensed prefix");
         licensed.assign(ids.begin(),ids.begin()+produced);capture(accepted_drafts);
     }
     struct Branch {
@@ -733,6 +739,7 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
     auto& p=*lanes_[lane];
     const auto reuse=plan.description.reusable_prompt_tokens;
     const bool greedy=plan.execution.sampling.temperature<=0 && !p.capture_logits;
+    const bool sampling_fast=!p.capture_logits && plan.execution.sampling.temperature>0;
     double vision_seconds=0.0;
     p.retained_prefix_end=p.retained_ids.size();
     const bool cacheable=plan.execution.allow_prefix_reuse && prompt.reusable_prefix;
@@ -787,7 +794,7 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
         restored=&p.checkpoints.back();
         p.join_archive();
         if(p.options.ram_kv.gpu_tokens)p.decoder.restore_ram_prefix(restored->ram,p.replay_edges);
-        p.decoder.restore_prefix_checkpoint(reuse,std::span(restored->image.get(),p.prefix_image_bytes),prompt.ids,greedy,prompt.has_media());
+        p.decoder.restore_prefix_checkpoint(reuse,std::span(restored->image.get(),p.prefix_image_bytes),prompt.ids,greedy,prompt.has_media(),sampling_fast);
         if(p.replay_edges){
             int begin=0;
             for(const auto& node:p.checkpoints){
@@ -802,7 +809,7 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
         vision_seconds=std::chrono::duration<double>(Clock::now()-started).count();
     }else{
         p.checkpoints.clear();p.retained_ids.clear();p.retained_identity={};
-        p.decoder.reset(prompt.visual_preread && !plan.execution.allow_prefix_reuse ? 0 : prompt.ids.size(),greedy,prompt.has_media());
+        p.decoder.reset(prompt.visual_preread && !plan.execution.allow_prefix_reuse ? 0 : prompt.ids.size(),greedy,prompt.has_media(),sampling_fast);
         if(prompt.has_media()){
             const auto started=Clock::now();
             p.decoder.set_vision(prompt);

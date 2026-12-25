@@ -66,7 +66,8 @@ public:
     // schedules execute sequentially and retain the same stream lifetimes.
     [[nodiscard]] const ops::PeerEvents& peer_events()const;
 
-    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false,bool media=false);
+    void reset(std::size_t prompt_tokens=0,bool greedy_without_logits=false,bool media=false,
+               bool sampling_fast=false);
     // Install media/positions before prefill. A verified cached frontier may
     // retain embeddings for complete matching media items already on the GPU.
     void set_vision(const PreparedPrompt& prompt,std::size_t cached_tokens=0);
@@ -84,7 +85,8 @@ public:
     void save_prefix_target_logits(std::span<std::byte> image);
     void save_prefix_checkpoint(std::span<std::byte> image,const std::byte* identity=nullptr);
     void restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,
-                                   std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media=false);
+                                   std::span<const std::int32_t> prompt,bool greedy_without_logits,bool media=false,
+                                   bool sampling_fast=false);
     // An exact prompt hit must resample against the saved target head before
     // switching to the saved draft distribution for the matching lookahead.
     void restore_prefix_draft(std::span<const std::byte> image);
