@@ -1,5 +1,6 @@
 #include "serve/http_server.h"
 
+#include "serve/http_body.h"
 #include "serve/openai_schema.h"
 #include "serve/responses_schema.h"
 
@@ -80,7 +81,7 @@ void validate_model(const std::string& requested, const std::string& available) 
 
 Json parse_json_body(const httplib::Request& request) {
     try {
-        return Json::parse(request.body);
+        return Json::parse(json_payload(request.body));
     } catch (const std::exception&) {
         ApiError error;
         error.status  = 400;

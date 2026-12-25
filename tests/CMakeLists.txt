@@ -429,6 +429,9 @@ ninfer_add_test(ninfer_http_error_handler_test
   LIBRARIES ninfer_serve)
 target_include_directories(ninfer_http_error_handler_test PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+ninfer_add_test(ninfer_http_body_test
+  SOURCES test_http_body.cpp
+  LIBRARIES ninfer_serve)
 ninfer_add_test(ninfer_model_residency_real_test
   SOURCES test_model_residency_real.cpp
   LIBRARIES ninfer_serve)

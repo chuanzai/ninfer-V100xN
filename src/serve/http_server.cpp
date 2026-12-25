@@ -2,12 +2,14 @@
 
 #include "serve/anthropic_schema.h"
 #include "serve/console_log.h"
+#include "serve/http_body.h"
 #include "serve/openai_schema.h"
 #include "serve/request_log.h"
 #include "serve/translate.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <chrono>
@@ -541,7 +543,7 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
 void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
     nlohmann::ordered_json body;
     try {
-        body = nlohmann::ordered_json::parse(req.body);
+        body = nlohmann::ordered_json::parse(json_payload(req.body));
     } catch (const std::exception&) {
         ApiError error;
         error.status  = 400;
@@ -554,6 +556,21 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         std::fprintf(stderr, "  head: %.400s\n", req.body.c_str());
         if (req.body.size() > 400) {
             std::fprintf(stderr, "  tail: %s\n", req.body.c_str() + req.body.size() - 300);
+        }
+        // Diagnostics 2026-12-09: dump the full rejected body so a corrupted
+        // (header-prepended / truncated) payload can be inspected byte-for-byte.
+        // Hex-escaped head so CR/LF and other control bytes are visible in journalctl.
+        {
+            std::string dbg;
+            const size_t n = std::min<size_t>(req.body.size(), 160);
+            for (size_t i = 0; i < n; ++i) {
+                const unsigned char ch = static_cast<unsigned char>(req.body[i]);
+                if (ch == '\r') dbg += "\\r";
+                else if (ch == '\n') dbg += "\\n";
+                else if (ch >= 0x20 && ch < 0x7f) dbg += static_cast<char>(ch);
+                else { char b[5]; std::snprintf(b, sizeof(b), "\\x%02x", ch); dbg += b; }
+            }
+            std::fprintf(stderr, "  head_esc: %s\n", dbg.c_str());
         }
         write_error(res, error);
         return;
@@ -750,7 +767,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Response& res) {
     nlohmann::json body;
     try {
-        body = nlohmann::json::parse(req.body);
+        body = nlohmann::json::parse(json_payload(req.body));
     } catch (const std::exception&) {
         ApiError error;
         error.status  = 400;
@@ -781,7 +798,7 @@ void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Respo
 void HttpServer::handle_messages(const httplib::Request& req, httplib::Response& res) {
     nlohmann::json body;
     try {
-        body = nlohmann::json::parse(req.body);
+        body = nlohmann::json::parse(json_payload(req.body));
     } catch (const std::exception&) {
         ApiError error;
         error.status  = 400;
