@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <future>
@@ -21,10 +22,23 @@
 namespace ninfer::targets::qwen4_35b_a3b {
 namespace {
 using Clock=std::chrono::steady_clock;
-// Host budget for prefix checkpoint images (GDN state + logits + draft ring).
-// Each lane keeps up to budget/(image+draft) checkpoints, so with two lanes
-// the worst-case total is twice this value.
-constexpr std::size_t prefix_state_budget=4ULL*1024*1024*1024;
+// Host budget for prefix checkpoint images (GDN state + logits + draft ring),
+// per lane. Override with NINFER_QWEN4_PREFIX_STATE_BUDGET_MIB on memory-
+// constrained hosts (for example 2048 on the 31 GiB deployment).
+std::size_t prefix_state_budget_bytes(){
+    constexpr std::size_t mib=1024ULL*1024ULL;
+    constexpr std::size_t default_mib=4096,min_mib=256,max_mib=16384;
+    const char* value=std::getenv("NINFER_QWEN4_PREFIX_STATE_BUDGET_MIB");
+    if(!value || !*value)return default_mib*mib;
+    char* end=nullptr;
+    const unsigned long long parsed=std::strtoull(value,&end,10);
+    if(end==value || *end!='\0' || parsed<min_mib || parsed>max_mib){
+        std::fprintf(stderr,"[ninfer-qwen4] ignoring invalid NINFER_QWEN4_PREFIX_STATE_BUDGET_MIB=%s (expected %zu..%zu MiB); using %zu MiB\n",
+                     value,min_mib,max_mib,default_mib);
+        return default_mib*mib;
+    }
+    return static_cast<std::size_t>(parsed)*mib;
+}
 struct PrefixCheckpoint {
     std::size_t frontier=0;
     TokenId next=-1;
@@ -546,6 +560,8 @@ Program::Program(std::span<const ModelView> weights,ExecutionContext& execution,
 {
     if(options.enable_vision && options.vision_device==VisionDevice::GpuTP4 && live_vision_bytes())
         live_=std::make_unique<LiveVision>(weights,execution,live_vision_bytes());
+    std::fprintf(stderr,"[ninfer-qwen4] prefix state budget: %zu MiB/lane\n",
+                 prefix_state_budget_bytes()/(1024ULL*1024ULL));
     lanes_.reserve(options.max_concurrency);
     for(std::uint32_t i=0;i<options.max_concurrency;++i)
         lanes_.push_back(std::make_unique<Impl>(weights,execution,options,capacity,weight_bytes,
@@ -745,7 +761,7 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
     const bool cacheable=plan.execution.allow_prefix_reuse && prompt.reusable_prefix;
     if(cacheable){
         p.prefix_image_bytes=p.decoder.prefix_checkpoint_bytes();
-        p.prefix_image_limit=prefix_state_budget/(p.prefix_image_bytes+(p.draft?DFlash::prefix_bytes:0));
+        p.prefix_image_limit=prefix_state_budget_bytes()/(p.prefix_image_bytes+(p.draft?DFlash::prefix_bytes:0));
     }
     const bool cross=reuse && plan.prefix_source_lane!=0xffffffffu && plan.prefix_source_lane!=lane;
     if(cross){
